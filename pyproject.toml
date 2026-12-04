@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "media-library"
+version = "0.1.0"
+description = "Normed, searchable media asset collections: package, CLI and web app"
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{ name = "Kevin Veen-Birkenbach", email = "kevin@veen.world" }]
+license = { text = "All rights reserved by Kevin Veen-Birkenbach" }
+urls = { Homepage = "https://github.com/kevinveenbirkenbach/media-library" }
+
+dependencies = ["defusedxml>=0.7", "jsonschema>=4.23", "license-expression>=30.4"]
+
+[project.optional-dependencies]
+app = ["fastapi>=0.115", "uvicorn>=0.32"]
+dev = ["pytest", "ruff", "wsgidav", "httpx", "playwright"]
+
+[project.scripts]
+media-library = "media_library.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+media_library = ["schema/*.json", "static/*"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "S", "ICN", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S104", "S603", "S607"]
+"e2e/*" = ["S101"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["media_library"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

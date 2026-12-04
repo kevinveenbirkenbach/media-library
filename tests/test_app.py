@@ -1,0 +1,146 @@
+import json
+
+import pytest
+from fastapi.testclient import TestClient
+
+from media_library import app as app_module
+from media_library import cli, collection, rbac
+
+GROUPS = {"viewer": "/roles/web-app-cst-media-library/viewer",
+          "editor": "/roles/web-app-cst-media-library/editor",
+          "administrator": "/roles/web-app-cst-media-library/administrator"}
+PATH = "images/beavers/2026-12-03_lake-dawn"
+HEADER = "X-Forwarded-Groups"
+
+
+@pytest.fixture
+def setup(tmp_path):
+    folder = tmp_path / "lib" / PATH
+    folder.mkdir(parents=True)
+    (folder / "a.png").write_bytes(b"\x89PNG")
+    collection.seal(folder, {"title": "Lake dawn", "creator": ["K"], "date": "2026-12-03", "source": "t",
+                             "rights": "CC0-1.0", "tags": ["lake"]})
+    (tmp_path / "secret.txt").write_text("no")
+    config = tmp_path / "sources.toml"
+    config.write_text('[[sources]]\nname = "local"\ntype = "local"\npath = "lib"\n')
+    return config, tmp_path / "index.sqlite", folder
+
+
+def client(setup, oauth2):
+    config, db, _ = setup
+    return TestClient(app_module.create_app(config, db, HEADER if oauth2 else None, GROUPS if oauth2 else {}))
+
+
+def as_group(role):
+    return {"X-Forwarded-Groups": f"other,{GROUPS[role].lstrip('/')}"}
+
+
+@pytest.mark.parametrize("header, role", [
+    (None, None), ("", None), ("/roles/x/viewer", None),
+    (GROUPS["viewer"], "viewer"), (f"{GROUPS['viewer']},{GROUPS['editor']}", "editor"),
+    (f" {GROUPS['administrator'].lstrip('/')} ,{GROUPS['viewer']}", "administrator"),
+])
+def test_role_for(header, role):
+    assert rbac.role_for(header, GROUPS) == role
+
+
+def test_viewer_searches_previews_and_cannot_write(setup):
+    web = client(setup, oauth2=True)
+    headers = as_group("viewer")
+    assert web.get("/api/me", headers=headers).json() == {"role": "viewer", "oauth2": True}
+    assert [row["path"] for row in web.get("/api/search", params={"q": "lake"}, headers=headers).json()] == [PATH]
+    preview = web.get("/api/file/local", params={"collection_path": PATH, "item": "a.png"}, headers=headers)
+    assert (preview.status_code, preview.headers["content-type"], preview.content) == (200, "image/png", b"\x89PNG")
+    params = {"collection_path": PATH}
+    assert web.put("/api/collection/local", params=params, json={"tags": ["x"]}, headers=headers).status_code == 403
+    assert web.post("/api/reindex", headers=headers).status_code == 403
+
+
+def test_no_group_gets_403_everywhere(setup):
+    web = client(setup, oauth2=True)
+    for path in ("/", "/api/me", "/api/search", "/api/facets"):
+        assert web.get(path).status_code == 403
+
+
+def test_editor_edit_lands_in_collection_json_and_index(setup):
+    web = client(setup, oauth2=True)
+    _, _, folder = setup
+    response = web.put("/api/collection/local", params={"collection_path": PATH},
+                       json={"tags": ["lake", "sunrise"], "title": "Lake at dawn"}, headers=as_group("editor"))
+    assert response.status_code == 200
+    stored = json.loads((folder / "collection.json").read_text())
+    assert (stored["tags"], stored["title"]) == (["lake", "sunrise"], "Lake at dawn")
+    assert collection.validate(folder) == []
+    found = web.get("/api/search", params={"q": "sunrise"}, headers=as_group("viewer")).json()
+    assert [row["title"] for row in found] == ["Lake at dawn"]
+
+
+@pytest.mark.parametrize("body", [{"items": []}, {"rights": "Higgsfield"}, {"date": "yesterday"}])
+def test_editor_cannot_touch_items_or_break_metadata(setup, body):
+    web = client(setup, oauth2=True)
+    _, _, folder = setup
+    before = (folder / "collection.json").read_text()
+    response = web.put("/api/collection/local", params={"collection_path": PATH}, json=body,
+                       headers=as_group("editor"))
+    assert response.status_code == 422
+    assert (folder / "collection.json").read_text() == before
+
+
+@pytest.mark.parametrize("item", ["../../secret.txt", "collection.json", "missing.png"])
+def test_file_route_serves_only_listed_items(setup, item):
+    web = client(setup, oauth2=True)
+    response = web.get("/api/file/local", params={"collection_path": PATH, "item": item}, headers=as_group("viewer"))
+    assert response.status_code == 404
+
+
+def test_administrator_reindexes(setup):
+    web = client(setup, oauth2=True)
+    assert web.post("/api/reindex", headers=as_group("administrator")).json() == {"collections": 1}
+
+
+def test_without_oauth2_everyone_is_administrator(setup):
+    web = client(setup, oauth2=False)
+    assert web.get("/api/me").json() == {"role": "administrator", "oauth2": False}
+
+
+@pytest.mark.parametrize("host, environ, allowed", [
+    ("127.0.0.1", {}, True), ("::1", {}, True), ("localhost", {}, True),
+    ("0.0.0.0", {}, False), ("192.168.1.5", {}, False), ("example.org", {}, False),
+    ("0.0.0.0", {"ML_OAUTH2": "true"}, True), ("0.0.0.0", {"ML_OAUTH2": "false"}, False),
+    ("0.0.0.0", {"ML_PUBLISHED_ON_LOOPBACK": "true"}, True),
+])
+def test_serve_binds_loopback_without_oauth2(host, environ, allowed):
+    assert cli.serve_allowed(host, environ) is allowed
+
+
+def test_serve_refuses_public_bind(monkeypatch):
+    monkeypatch.delenv("ML_OAUTH2", raising=False)
+    monkeypatch.delenv("ML_PUBLISHED_ON_LOOPBACK", raising=False)
+    assert cli.main(["serve", "--host", "0.0.0.0", "--port", "8080"]) == 1
+
+
+def test_oauth2_without_groups_fails_loud(setup):
+    config, db, _ = setup
+    with pytest.raises(ValueError, match="group path"):
+        app_module.create_app(config, db, HEADER, {"viewer": GROUPS["viewer"]})
+
+
+def test_groups_from_another_header_are_ignored(setup):
+    web = client(setup, oauth2=True)
+    response = web.get("/api/me", headers={"X-Auth-Request-Groups": GROUPS["administrator"]})
+    assert response.status_code == 403
+
+
+def test_from_env_requires_groups_header(setup, monkeypatch):
+    config, db, _ = setup
+    monkeypatch.setenv("ML_CONFIG", str(config))
+    monkeypatch.setenv("ML_DB", str(db))
+    monkeypatch.setenv("ML_OAUTH2", "true")
+    monkeypatch.delenv("ML_GROUPS_HEADER", raising=False)
+    with pytest.raises(SystemExit, match="ML_GROUPS_HEADER"):
+        app_module.from_env()
+
+
+def test_page_is_served(setup):
+    response = client(setup, oauth2=True).get("/", headers=as_group("viewer"))
+    assert (response.status_code, response.headers["content-type"]) == (200, "text/html; charset=utf-8")

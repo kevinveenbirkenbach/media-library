@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Media Library</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <header class="bar">
+    <h1>Media Library</h1>
+    <form id="search" role="search">
+      <input id="q" type="search" name="q" placeholder="Search title, tag, licence, file" aria-label="Search">
+      <select name="kind" aria-label="Type"><option value="">All types</option></select>
+      <select name="subject" aria-label="Subject"><option value="">All subjects</option></select>
+      <select name="tag" aria-label="Tag"><option value="">All tags</option></select>
+      <select name="rights" aria-label="Licence"><option value="">All licences</option></select>
+    </form>
+    <span id="role" class="role"></span>
+  </header>
+  <main>
+    <p id="count" class="muted" aria-live="polite"></p>
+    <ul id="results" class="grid"></ul>
+  </main>
+  <dialog id="detail">
+    <form method="dialog" class="close"><button aria-label="Close">×</button></form>
+    <h2 id="detail-title"></h2>
+    <p id="detail-meta" class="muted"></p>
+    <div id="detail-preview" class="preview"></div>
+    <form id="edit" hidden>
+      <label>Title <input name="title" required></label>
+      <label>Creator <input name="creator" required></label>
+      <label>Date <input name="date" type="date" required></label>
+      <label>Licence (SPDX or LicenseRef-) <input name="rights" required></label>
+      <label>Subject <input name="subject"></label>
+      <label>Tags <input name="tags"></label>
+      <label>Description <textarea name="description" rows="3"></textarea></label>
+      <button type="submit">Save</button>
+      <output id="edit-status"></output>
+    </form>
+    <ul id="detail-items" class="items"></ul>
+  </dialog>
+</body>
+</html>

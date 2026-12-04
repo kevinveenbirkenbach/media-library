@@ -1,0 +1,11 @@
+[[sources]]
+name = "local"
+type = "local"
+path = "/library"
+
+[[sources]]
+name = "personal"
+type = "webdav"
+url = "https://cloud.example.org/public.php/webdav/"
+user_env = "ML_PERSONAL_SHARE_TOKEN"
+password_env = "ML_PERSONAL_SHARE_PASSWORD"

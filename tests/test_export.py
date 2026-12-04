@@ -1,0 +1,113 @@
+import pytest
+
+from media_library import cli, collection, export
+
+SOURCES = """| ID | Input (path) | What |
+| --- | --- | --- |
+| O05 | `model/beaver.blend` | the beaver |
+| H36 | `.cache/teaser/work/poses/dl` | poses |
+"""
+
+MAPPING = """[[collection]]
+path = "models/beavers/2026-11-29_beaver-avatar"
+from = ["films/assets/avatar/model/beaver.blend"]
+ids = ["O05"]
+title = "Beaver avatar"
+creator = ["Kevin Veen-Birkenbach"]
+date = "2026-11-29"
+rights = "LicenseRef-Infinito-Nexus-Assets"
+tags = ["beaver", "blender"]
+
+[[collection]]
+path = "images/crowds/2026-12-02_pariser-platz-poses"
+from = ["films/teaser-v8/work/poses/dl"]
+ids = ["H36"]
+title = "Pariser Platz poses"
+creator = ["Higgsfield"]
+date = "2026-12-02"
+rights = "LicenseRef-Higgsfield-Terms-2026-10-23"
+"""
+
+
+@pytest.fixture
+def movie(tmp_path):
+    root = tmp_path / "movie"
+    (root / "films/assets/avatar/model").mkdir(parents=True)
+    (root / "films/assets/avatar/model/beaver.blend").write_bytes(b"blend")
+    poses = root / "films/teaser-v8/work/poses/dl"
+    (poses / "list-1").mkdir(parents=True)
+    (poses / "list-1/00.png").write_bytes(b"pose-0")
+    (poses / "list-1/01.png").write_bytes(b"pose-1")
+    (root / "films/teaser-v8/SOURCES.md").write_text(SOURCES)
+    (tmp_path / "mapping.toml").write_text(MAPPING)
+    return root
+
+
+def run(movie, tmp_path):
+    return export.export(movie, tmp_path / "mapping.toml", movie / "films/teaser-v8/SOURCES.md", tmp_path / "lib")
+
+
+def snapshot(root):
+    return {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in sorted(root.rglob("*")) if path.is_file()}
+
+
+def test_export_writes_valid_collections_and_second_run_changes_nothing(movie, tmp_path):
+    assert run(movie, tmp_path) == [
+        "models/beavers/2026-11-29_beaver-avatar/beaver.blend",
+        "images/crowds/2026-12-02_pariser-platz-poses/list-1/00.png",
+        "images/crowds/2026-12-02_pariser-platz-poses/list-1/01.png",
+    ]
+    library = tmp_path / "lib"
+    for folder in (library / "models/beavers/2026-11-29_beaver-avatar",
+                   library / "images/crowds/2026-12-02_pariser-platz-poses"):
+        assert collection.validate(folder) == []
+    before = snapshot(library)
+    assert run(movie, tmp_path) == []
+    assert snapshot(library) == before
+
+
+def test_changed_input_is_copied_again(movie, tmp_path):
+    run(movie, tmp_path)
+    (movie / "films/assets/avatar/model/beaver.blend").write_bytes(b"blend-2")
+    assert run(movie, tmp_path) == ["models/beavers/2026-11-29_beaver-avatar/beaver.blend"]
+    assert collection.validate(tmp_path / "lib/models/beavers/2026-11-29_beaver-avatar") == []
+
+
+def test_movie_is_never_written(movie, tmp_path):
+    before = snapshot(movie)
+    run(movie, tmp_path)
+    assert snapshot(movie) == before
+
+
+def test_unknown_source_id_fails(movie, tmp_path):
+    (tmp_path / "mapping.toml").write_text(MAPPING.replace('"H36"', '"H99"'))
+    with pytest.raises(ValueError, match="H99"):
+        run(movie, tmp_path)
+
+
+def test_missing_input_names_dvc_pull(movie, tmp_path):
+    (movie / "films/assets/avatar/model/beaver.blend").unlink()
+    with pytest.raises(FileNotFoundError, match="dvc pull"):
+        run(movie, tmp_path)
+
+
+@pytest.mark.parametrize("path", ["../x/2026-01-01_a", "models/beavers/beaver", "/abs/2026-01-01_a"])
+def test_bad_library_paths_fail(movie, tmp_path, path):
+    (tmp_path / "mapping.toml").write_text(MAPPING.replace("models/beavers/2026-11-29_beaver-avatar", path, 1))
+    with pytest.raises(ValueError, match="not a library collection path"):
+        run(movie, tmp_path)
+
+
+def test_clashing_names_fail(movie, tmp_path):
+    (tmp_path / "mapping.toml").write_text(MAPPING.replace(
+        'from = ["films/teaser-v8/work/poses/dl"]',
+        'from = ["films/teaser-v8/work/poses/dl", "films/teaser-v8/work/poses/dl"]'))
+    with pytest.raises(ValueError, match="several inputs"):
+        run(movie, tmp_path)
+
+
+def test_cli_export(movie, tmp_path, capsys):
+    argv = ["export", "--from-dvc", str(movie), "--mapping", str(tmp_path / "mapping.toml"),
+            "--sources", str(movie / "films/teaser-v8/SOURCES.md"), "--to", str(tmp_path / "lib")]
+    assert cli.main(argv) == 0
+    assert len(capsys.readouterr().out.splitlines()) == 3
