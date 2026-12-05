@@ -38,7 +38,7 @@ select = ["E", "F", "W", "I", "UP", "B", "S", "ICN", "RUF"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["S101", "S104", "S603", "S607"]
-"e2e/*" = ["S101"]
+"e2e/*" = ["S101", "S603", "S607"]
 "compose/*" = ["S101", "S603", "S607"]
 
 [tool.ruff.lint.flake8-bugbear]

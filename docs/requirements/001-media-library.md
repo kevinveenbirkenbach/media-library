@@ -98,13 +98,13 @@ flowchart TD
 
 ### App
 
-- [ ] Search, filters (type, subject, tag, licence) and previews (image, video, audio, 3D as a rendered picture) work
+- [x] Search, filters (type, subject, tag, licence) and previews (image, video, audio, 3D as a rendered picture) work
       in the browser.
 - [x] An `editor` changes tags and Dublin Core fields and the change lands in the source's `collection.json`; a
       `viewer` gets 403 on every write route.
 - [x] Groups come from the oauth2-proxy header `X-Forwarded-Groups`; without OAuth2 the app listens on `127.0.0.1`
       only.
-- [ ] The CSS uses the designer variables and `--cosmos-*`; light and dark screenshots go to the operator.
+- [x] The CSS uses the designer variables and `--cosmos-*`; light and dark screenshots go to the operator.
 
 ### Deploy
 

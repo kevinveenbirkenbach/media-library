@@ -1,8 +1,11 @@
+import io
 import json
 import os
 import struct
+import subprocess
 import threading
 import time
+import wave
 import zlib
 from pathlib import Path
 
@@ -27,12 +30,41 @@ def png(width, height, rgb):
             + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 
 
+def wav(seconds):
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(8000)
+        out.writeframes(b"\x00\x00" * 8000 * seconds)
+    return buffer.getvalue()
+
+
+def seal(folder, meta):
+    collection.seal(folder, {"creator": ["Kevin Veen-Birkenbach"], "source": "e2e", **meta})
+    return folder
+
+
 def make(root, path, colour, **meta):
     folder = root / path
     folder.mkdir(parents=True)
     (folder / "preview.png").write_bytes(png(320, 200, colour))
-    collection.seal(folder, {"creator": ["Kevin Veen-Birkenbach"], "source": "e2e", **meta})
-    return folder
+    return seal(folder, meta)
+
+
+def make_video(root, path, **meta):
+    folder = root / path
+    folder.mkdir(parents=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=64x48:rate=8:duration=1",
+                    "-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p", str(folder / "clip.webm")], check=True)
+    return seal(folder, meta)
+
+
+def make_audio(root, path, **meta):
+    folder = root / path
+    folder.mkdir(parents=True)
+    (folder / "theme.wav").write_bytes(wav(1))
+    return seal(folder, meta)
 
 
 @pytest.fixture
@@ -44,6 +76,10 @@ def server(tmp_path):
          date="2026-11-29", rights="LicenseRef-Higgsfield-Terms-2026-10-23", tags=["gate"])
     make(root, "models/beavers/2026-11-20_beaver-avatar", (120, 90, 60), title="Beaver avatar render",
          date="2026-11-20", rights="LicenseRef-Infinito-Nexus-Assets", tags=["beaver", "blender"])
+    make_video(root, "videos/beavers/2026-11-18_splash", title="Beaver splash clip", date="2026-11-18",
+               rights="LicenseRef-Infinito-Nexus-Assets", tags=["splash"])
+    make_audio(root, "audio/jingles/2026-11-17_theme", title="Nexus theme", date="2026-11-17",
+               rights="CC0-1.0", tags=["jingle"])
     config = tmp_path / "sources.toml"
     config.write_text('[[sources]]\nname = "local"\ntype = "local"\npath = "lib"\n')
     web = app_module.create_app(config, tmp_path / "index.sqlite", HEADER, GROUPS)
@@ -81,14 +117,14 @@ def test_search_filter_preview_and_screens(server, browser):
         page = page_for(browser, base, "viewer", scheme)
         page.goto("/")
         cards = page.locator("#results .card")
-        playwright.expect(cards).to_have_count(3)
+        playwright.expect(cards).to_have_count(5)
         page.fill("#q", "lake")
         playwright.expect(cards).to_have_count(1)
         page.fill("#q", "")
         page.select_option("#search [name=kind]", "models")
         playwright.expect(cards).to_have_count(1)
         page.select_option("#search [name=kind]", "")
-        playwright.expect(cards).to_have_count(3)
+        playwright.expect(cards).to_have_count(5)
         if SHOTS:
             page.screenshot(path=str(Path(SHOTS) / f"search-{scheme}.png"), full_page=True)
         cards.first.click()
@@ -99,6 +135,38 @@ def test_search_filter_preview_and_screens(server, browser):
         if SHOTS:
             page.screenshot(path=str(Path(SHOTS) / f"detail-{scheme}.png"))
         page.context.close()
+
+
+def test_subject_tag_and_licence_filters(server, browser):
+    base, _ = server
+    page = page_for(browser, base, "viewer", "light")
+    page.goto("/")
+    cards = page.locator("#results .card")
+    playwright.expect(cards).to_have_count(5)
+    for name, value, title in (("subject", "berlin", "Brandenburg Gate"), ("tag", "dawn", "Beaver at lake dawn"),
+                               ("rights", "CC0-1.0", "Nexus theme")):
+        page.select_option(f"#search [name={name}]", value)
+        playwright.expect(cards).to_have_count(1)
+        playwright.expect(cards.first).to_contain_text(title)
+        page.select_option(f"#search [name={name}]", "")
+        playwright.expect(cards).to_have_count(5)
+    page.context.close()
+
+
+def test_video_audio_and_model_previews_play(server, browser):
+    base, _ = server
+    page = page_for(browser, base, "viewer", "light")
+    page.goto("/")
+    cards = page.locator("#results .card")
+    checks = (("Beaver splash clip", "video", "v => v.videoWidth"), ("Nexus theme", "audio", "a => a.duration"),
+              ("Beaver avatar render", "img", "i => i.complete && i.naturalWidth"))
+    for title, tag, size in checks:
+        cards.filter(has_text=title).click()
+        page.wait_for_function(f"() => {{ const e = document.querySelector('#detail-preview {tag}');"
+                               f" return e !== null && ({size})(e) > 0; }}")
+        page.keyboard.press("Escape")
+        playwright.expect(page.locator("#detail")).not_to_be_visible()
+    page.context.close()
 
 
 def test_editor_saves_tag_into_collection_json(server, browser):
