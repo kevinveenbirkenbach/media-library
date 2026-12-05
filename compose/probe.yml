@@ -1,0 +1,18 @@
+services:
+  app:
+    ports: !reset []
+    volumes:
+      - ${ML_SOURCES:?set ML_SOURCES to the sources TOML}:/config/sources.toml:ro
+      - ${ML_LIBRARY:?set ML_LIBRARY to the local library folder}:/library
+      - index:/data
+
+  probe:
+    image: media-library:local
+    profiles: [probe]
+    read_only: true
+    depends_on:
+      app:
+        condition: service_healthy
+    entrypoint: ["python", "/probe/probe.py"]
+    volumes:
+      - ./compose/probe.py:/probe/probe.py:ro

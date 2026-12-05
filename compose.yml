@@ -1,0 +1,27 @@
+services:
+  app:
+    build: .
+    image: media-library:local
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    mem_limit: 512m
+    cpus: 1.0
+    ports:
+      - "127.0.0.1:${ML_PORT:?set ML_PORT, the loopback port to serve on}:8080"
+    environment:
+      ML_CONFIG: /config/sources.toml
+      ML_DB: /data/index.sqlite
+      ML_OAUTH2: "false"
+      ML_PUBLISHED_ON_LOOPBACK: "true"
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - ./sources.toml:/config/sources.toml:ro
+      - ${ML_LIBRARY:?set ML_LIBRARY to the local library folder}:/library
+      - index:/data
+
+volumes:
+  index:
