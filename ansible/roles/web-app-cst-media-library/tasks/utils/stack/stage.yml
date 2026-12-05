@@ -1,0 +1,12 @@
+---
+- name: "📁 Create the config directory of '{{ application_id }}'"
+  ansible.builtin.file:
+    path: "{{ MEDIA_LIBRARY_CONFIG_DIR }}"
+    state: directory
+    mode: "0755"
+
+- name: "📄 Render the sources of '{{ application_id }}'"
+  stack_host_template:
+    src: "{{ lookup('path_absolute', 'roles/web-app-cst-media-library/templates/sources.toml.j2') }}"
+    dest: "{{ MEDIA_LIBRARY_CONFIG_FILE }}"
+    mode: "0444"

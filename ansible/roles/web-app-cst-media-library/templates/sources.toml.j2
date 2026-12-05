@@ -1,0 +1,16 @@
+{% if MEDIA_LIBRARY_SOURCES | length == 0 %}
+sources = []
+{% endif %}
+{% for source in MEDIA_LIBRARY_SOURCES %}
+[[sources]]
+name = {{ source.name | to_json }}
+type = {{ source.type | to_json }}
+{% if source.type == 'local' %}
+path = {{ ([MEDIA_LIBRARY_LIBRARY_TARGET, source.path] | path_join) | to_json }}
+{% else %}
+url = {{ source.url | to_json }}
+user_env = {{ (MEDIA_LIBRARY_WEBDAV_ENV[source.name] ~ '_USER') | to_json }}
+password_env = {{ (MEDIA_LIBRARY_WEBDAV_ENV[source.name] ~ '_PASSWORD') | to_json }}
+{% endif %}
+
+{% endfor %}

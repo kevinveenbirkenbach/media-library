@@ -1,0 +1,5 @@
+---
+# nocheck: info-media self-written media library; no demo video
+logo:
+  class: fa-solid fa-photo-film
+homepage: https://github.com/kevinveenbirkenbach/media-library

@@ -1,0 +1,4 @@
+---
+canonical:
+  - library.{{ DOMAIN_PRIMARY }}
+aliases: []

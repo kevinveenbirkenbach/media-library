@@ -1,0 +1,23 @@
+---
+application_id: "web-app-cst-media-library"
+entity_name: "{{ application_id | entity_name }}"
+domain: "{{ lookup('domain', application_id) }}"
+http_port: "{{ lookup('config', application_id, 'services.media-library.ports.local.http') }}"
+
+MEDIA_LIBRARY_CONTAINER: "{{ lookup('config', application_id, 'services.media-library.name') }}"
+MEDIA_LIBRARY_SOURCES: "{{ lookup('config', application_id, 'services.media-library.sources') }}"
+MEDIA_LIBRARY_LIBRARY_PATH: "{{ lookup('config', application_id, 'services.media-library.library_path') }}"
+MEDIA_LIBRARY_WEBDAV_CREDENTIALS: "{{ lookup('config', application_id, 'secrets.credentials.webdav') }}"
+
+MEDIA_LIBRARY_CONFIG_FILE: "{{ lookup('volume', application_id, 'sources_toml').source }}"
+MEDIA_LIBRARY_CONFIG_DIR: "{{ MEDIA_LIBRARY_CONFIG_FILE | dirname }}"
+MEDIA_LIBRARY_CONFIG_TARGET: "{{ lookup('volume', application_id, 'sources_toml').target }}"
+MEDIA_LIBRARY_DB: "{{ [lookup('volume', application_id, 'index').target, 'index.sqlite'] | path_join }}"
+MEDIA_LIBRARY_LIBRARY_TARGET: "{{ lookup('volume', application_id, 'library').target }}"
+
+MEDIA_LIBRARY_WEBDAV_ENV: >-
+  {%- set out = {} -%}
+  {%- for source in MEDIA_LIBRARY_SOURCES if source.type == 'webdav' -%}
+    {%- set _ = out.update({source.name: 'ML_WEBDAV_' ~ (source.name | upper | regex_replace('[^A-Z0-9]+', '_'))}) -%}
+  {%- endfor -%}
+  {{ out }}

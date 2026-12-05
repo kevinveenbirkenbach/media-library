@@ -1,0 +1,6 @@
+---
+roles:
+  viewer:
+    description: Searches the media library and previews its collections
+  editor:
+    description: Searches and previews the media library and edits the tags and Dublin Core metadata of its collections

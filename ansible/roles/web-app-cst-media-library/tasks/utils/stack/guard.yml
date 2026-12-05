@@ -1,0 +1,38 @@
+---
+- name: "🧱 Check the source names of '{{ application_id }}'"
+  ansible.builtin.assert:
+    that:
+      - MEDIA_LIBRARY_SOURCES | map(attribute='name') | list | length == MEDIA_LIBRARY_SOURCES | map(attribute='name') | unique | list | length
+      - MEDIA_LIBRARY_WEBDAV_ENV.values() | list | length == MEDIA_LIBRARY_WEBDAV_ENV.values() | unique | list | length
+      - MEDIA_LIBRARY_SOURCES | rejectattr('type', 'in', ['local', 'webdav']) | list | length == 0
+    fail_msg: "services.media-library.sources of {{ application_id }} needs unique names, names that stay unique as environment variable prefixes, and the type local or webdav"
+    quiet: true
+
+- name: "🧱 Check the local sources of '{{ application_id }}'"
+  ansible.builtin.assert:
+    that:
+      - MEDIA_LIBRARY_LIBRARY_PATH | length > 0
+      - "'path' in media_library_source"
+    fail_msg: "Local source {{ media_library_source.name }} of {{ application_id }} needs a path and services.media-library.library_path, the host folder mounted at {{ MEDIA_LIBRARY_LIBRARY_TARGET
+      }}"
+    quiet: true
+  loop: "{{ MEDIA_LIBRARY_SOURCES | selectattr('type', 'equalto', 'local') | list }}"
+  loop_control:
+    loop_var: media_library_source
+    label: "{{ media_library_source.name }}"
+
+- name: "🧱 Check the WebDAV sources of '{{ application_id }}'"
+  ansible.builtin.assert:
+    that:
+      - "'url' in media_library_source"
+      - media_library_source.name in MEDIA_LIBRARY_WEBDAV_CREDENTIALS
+      - "'user' in MEDIA_LIBRARY_WEBDAV_CREDENTIALS[media_library_source.name]"
+      - "'password' in MEDIA_LIBRARY_WEBDAV_CREDENTIALS[media_library_source.name]"
+    fail_msg: "WebDAV source {{ media_library_source.name }} of {{ application_id }} needs a url and the vault credential secrets.credentials.webdav.{{ media_library_source.name
+      }} with user and password"
+    quiet: true
+  loop: "{{ MEDIA_LIBRARY_SOURCES | selectattr('type', 'equalto', 'webdav') | list }}"
+  loop_control:
+    loop_var: media_library_source
+    label: "{{ media_library_source.name }}"
+  no_log: "{{ MASK_CREDENTIALS_IN_LOGS | bool }}"

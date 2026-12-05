@@ -1,0 +1,23 @@
+---
+index:
+  type: volume
+  # nocheck: nfs-false-data-loss  Reason: regenerable cache; the app rebuilds the index from its sources at every start
+  nfs: false
+  mounts:
+    - service: media-library
+      target: /data
+sources_toml:
+  type: config
+  source: "{{ [lookup('container', 'web-app-cst-media-library', 'directories.volumes'), 'config', 'sources.toml'] | path_join }}"
+  mode: "0444"
+  mounts:
+    - service: media-library
+      target: /config/sources.toml
+library:
+  type: bind
+  source: "{{ lookup('config', 'web-app-cst-media-library', 'services.media-library.library_path') }}"
+  mounts:
+    - service: media-library
+      target: /library
+      read_only: false
+      when: "{{ lookup('config', 'web-app-cst-media-library', 'services.media-library.library_path') | length > 0 }}"
