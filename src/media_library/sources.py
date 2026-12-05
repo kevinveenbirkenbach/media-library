@@ -17,6 +17,16 @@ from media_library.collection import COLLECTION
 DAV = "{DAV:}"
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    # urllib copies the Authorization header to any redirect target, so a redirect from the share would leak the
+    # Basic credentials to another host or to cleartext http; a 3xx answer raises HTTPError instead.
+    def redirect_request(self, *_args, **_kwargs):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def _loopback(host: str | None) -> bool:
     try:
         return host is not None and ipaddress.ip_address(host).is_loopback
@@ -27,11 +37,19 @@ def _loopback(host: str | None) -> bool:
 class Source(Protocol):
     name: str
 
-    def collections(self) -> Iterator[tuple[str, dict]]: ...
+    def collections(self) -> Iterator[tuple[str, dict | None]]: ...
 
     def read(self, path: str) -> bytes: ...
 
     def write_text(self, path: str, text: str) -> None: ...
+
+
+def _parse(raw: bytes) -> dict | None:
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def safe(path: str) -> str:
@@ -46,16 +64,23 @@ class LocalSource:
     name: str
     root: Path
 
-    def collections(self) -> Iterator[tuple[str, dict]]:
+    def collections(self) -> Iterator[tuple[str, dict | None]]:
         for file in sorted(self.root.rglob(COLLECTION)):
             parent = file.parent.relative_to(self.root).as_posix()
-            yield ("" if parent == "." else parent), json.loads(file.read_text())
+            yield ("" if parent == "." else parent), _parse(file.read_bytes())
+
+    def file(self, path: str) -> Path:
+        root = self.root.resolve()
+        target = (root / safe(path)).resolve()
+        if not target.is_relative_to(root):
+            raise ValueError(f"path {path!r} leaves the source through a symbolic link")
+        return target
 
     def read(self, path: str) -> bytes:
-        return (self.root / safe(path)).read_bytes()
+        return self.file(path).read_bytes()
 
     def write_text(self, path: str, text: str) -> None:
-        (self.root / safe(path)).write_text(text)
+        self.file(path).write_text(text)
 
 
 @dataclass
@@ -77,7 +102,7 @@ class WebDavSource:
             data=data, method=method,
             headers={"Authorization": f"Basic {token}", **(headers or {})},
         )
-        return urllib.request.urlopen(outgoing, timeout=60)  # noqa: S310
+        return _OPENER.open(outgoing, timeout=60)
 
     def _listing(self, folder: str) -> Iterator[tuple[str, bool]]:
         with self._request("PROPFIND", folder, headers={"Depth": "1"}) as response:
@@ -86,11 +111,14 @@ class WebDavSource:
         for entry in tree.iter(f"{DAV}response"):
             href = urllib.parse.unquote(urllib.parse.urlparse(entry.findtext(f"{DAV}href")).path)
             relative = href[len(base):].strip("/") if href.startswith(base) else None
-            if relative is None or relative == folder.strip("/"):
+            if relative is None or relative == folder.strip("/") or not relative.startswith(folder):
                 continue
-            yield relative, entry.find(f".//{DAV}collection") is not None
+            try:
+                yield safe(relative), entry.find(f".//{DAV}collection") is not None
+            except ValueError:
+                continue
 
-    def collections(self) -> Iterator[tuple[str, dict]]:
+    def collections(self) -> Iterator[tuple[str, dict | None]]:
         pending = [""]
         while pending:
             folder = pending.pop()
@@ -99,7 +127,7 @@ class WebDavSource:
                     pending.append(path + "/")
                 elif PurePosixPath(path).name == COLLECTION:
                     parent = PurePosixPath(path).parent.as_posix()
-                    yield ("" if parent == "." else parent), json.loads(self.read(path))
+                    yield ("" if parent == "." else parent), _parse(self.read(path))
 
     def read(self, path: str) -> bytes:
         with self._request("GET", safe(path)) as response:

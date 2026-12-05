@@ -28,7 +28,8 @@ def setup(tmp_path):
 
 def client(setup, oauth2):
     config, db, _ = setup
-    return TestClient(app_module.create_app(config, db, HEADER if oauth2 else None, GROUPS if oauth2 else {}))
+    return TestClient(app_module.create_app(config, db, HEADER if oauth2 else None, GROUPS if oauth2 else {}),
+                      base_url="http://localhost")
 
 
 def as_group(role):
@@ -91,6 +92,45 @@ def test_file_route_serves_only_listed_items(setup, item):
     web = client(setup, oauth2=True)
     response = web.get("/api/file/local", params={"collection_path": PATH, "item": item}, headers=as_group("viewer"))
     assert response.status_code == 404
+
+
+def test_file_response_cannot_run_script_on_the_app_origin(setup):
+    web = client(setup, oauth2=True)
+    response = web.get("/api/file/local", params={"collection_path": PATH, "item": "a.png"}, headers=as_group("viewer"))
+    assert (response.headers["content-security-policy"], response.headers["x-content-type-options"]) == (
+        "sandbox", "nosniff")
+
+
+def test_editor_cannot_write_a_collection_outside_the_index(setup):
+    web = client(setup, oauth2=True)
+    _, _, folder = setup
+    late = folder.parent / "2026-12-04_late"
+    late.mkdir()
+    (late / "b.png").write_bytes(b"\x89PNG")
+    collection.seal(late, {"title": "Late", "creator": ["K"], "date": "2026-12-04", "source": "t", "rights": "CC0-1.0"})
+    before = (late / "collection.json").read_text()
+    for path in (PATH.replace("/", "/./", 1), "images/beavers/2026-12-04_late"):
+        response = web.put("/api/collection/local", params={"collection_path": path}, json={"title": "x"},
+                           headers=as_group("editor"))
+        assert response.status_code == 404
+    assert (late / "collection.json").read_text() == before
+
+
+def test_editor_body_must_be_an_object(setup):
+    web = client(setup, oauth2=True)
+    response = web.put("/api/collection/local", params={"collection_path": PATH}, json=["title"],
+                       headers=as_group("editor"))
+    assert response.status_code == 422
+
+
+def test_search_limit_never_lifts_the_cap():
+    assert [app_module.SearchParams(limit=limit).filters().limit for limit in (-1, 0, 5, 5000)] == [1, 1, 5, 1000]
+
+
+def test_without_oauth2_a_foreign_host_name_is_refused(setup):
+    config, db, _ = setup
+    web = TestClient(app_module.create_app(config, db, None, {}), base_url="http://rebound.example.org")
+    assert web.get("/api/me").status_code == 400
 
 
 def test_administrator_reindexes(setup):

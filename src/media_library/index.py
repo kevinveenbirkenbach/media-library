@@ -1,9 +1,11 @@
 import json
 import sqlite3
+import sys
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
+from media_library.collection import metadata_problems
 from media_library.sources import Source
 
 KINDS = ("images", "videos", "audio", "models", "textures")
@@ -35,7 +37,8 @@ def build(db: Path, sources: Iterable[Source]) -> int:
         sources: the configured sources.
 
     Returns:
-        The number of indexed collections.
+        The number of indexed collections; a collection.json that is no JSON object or fails the schema is skipped
+        with a line on stderr.
     """
     connection = connect(db)
     with connection:
@@ -43,6 +46,10 @@ def build(db: Path, sources: Iterable[Source]) -> int:
         connection.execute("DELETE FROM search")
         for source in sources:
             for path, data in source.collections():
+                problems = ["not a JSON object"] if data is None else metadata_problems(data)
+                if problems:
+                    print(f"skipped {source.name}:/{path}: {'; '.join(problems)}", file=sys.stderr)
+                    continue
                 _insert(connection, source.name, path, data)
     count = connection.execute("SELECT count(*) FROM collections").fetchone()[0]
     connection.close()

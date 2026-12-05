@@ -82,6 +82,28 @@ def test_local_source_refuses_escaping_paths(tmp_path, path):
         sources.LocalSource("local", tmp_path).read(path)
 
 
+def test_local_source_refuses_symbolic_links_out_of_the_root(tmp_path):
+    root = tmp_path / "lib"
+    root.mkdir()
+    (tmp_path / "secret.txt").write_text("no")
+    (root / "leak").symlink_to(tmp_path / "secret.txt")
+    source = sources.LocalSource("local", root)
+    with pytest.raises(ValueError, match="symbolic link"):
+        source.read("leak")
+    with pytest.raises(ValueError, match="symbolic link"):
+        source.write_text("leak", "overwritten")
+    assert (tmp_path / "secret.txt").read_text() == "no"
+
+
+@pytest.mark.parametrize("body", ["[]", "{", '{"title": 1}'])
+def test_build_skips_a_broken_collection(library, body):
+    _, config, db = library
+    broken = config.parent / "lib" / "images" / "beavers" / "2026-12-01_broken"
+    broken.mkdir()
+    (broken / "collection.json").write_text(body)
+    assert index.build(db, sources.load(config)) == 2
+
+
 def test_webdav_credentials_come_from_named_env(tmp_path, monkeypatch):
     config = tmp_path / "sources.toml"
     config.write_text('[[sources]]\nname = "cloud"\ntype = "webdav"\nurl = "https://example.invalid/dav/"\n'

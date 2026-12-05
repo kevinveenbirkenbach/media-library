@@ -10,17 +10,21 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from media_library import collection, index, rbac, sources
 
 EDITABLE = ("title", "creator", "date", "description", "subject", "tags", "rights")
+# The media type comes from whoever wrote the share, so an HTML or SVG asset must not run script on the app's origin.
+UNTRUSTED_FILE = {"Content-Security-Policy": "sandbox", "X-Content-Type-Options": "nosniff"}
+LOOPBACK_HOSTS = ["localhost", "127.0.0.1"]
 
 
 @dataclass(frozen=True)
 class SearchParams:
     """Args:
         q, kind, subject, tag, rights: see index.Filters (query is q); an empty string skips the filter.
-        limit: maximum rows, capped at 1000.
+        limit: maximum rows, clamped to 1..1000.
     """
 
     q: str = ""
@@ -33,7 +37,7 @@ class SearchParams:
 
     def filters(self) -> index.Filters:
         return index.Filters(self.q, self.kind or None, self.subject or None, self.tag or None, self.rights or None,
-                             min(self.limit, 1000))
+                             max(1, min(self.limit, 1000)))
 
 
 @dataclass(frozen=True)
@@ -123,8 +127,8 @@ def _file_route(app: FastAPI, wiring: Wiring) -> None:
         target = _source_of(wiring.by_name, source)
         path = f"{collection_path}/{item}" if collection_path else item
         if isinstance(target, sources.LocalSource):
-            return FileResponse(target.root / sources.safe(path), media_type=entry["media_type"])
-        return Response(target.read(path), media_type=entry["media_type"])
+            return FileResponse(target.file(path), media_type=entry["media_type"], headers=UNTRUSTED_FILE)
+        return Response(target.read(path), media_type=entry["media_type"], headers=UNTRUSTED_FILE)
 
 
 def _write_routes(app: FastAPI, wiring: Wiring) -> None:
@@ -132,10 +136,14 @@ def _write_routes(app: FastAPI, wiring: Wiring) -> None:
     async def edit(source: str, collection_path: str, request: Request, _: str = Depends(wiring.need("editor")),
                    handle=Depends(wiring.connection)):
         changes = await request.json()
+        if not isinstance(changes, dict):
+            raise HTTPException(422, "body must be a JSON object")
         unknown = sorted(set(changes) - set(EDITABLE))
         if unknown:
             raise HTTPException(422, f"not editable: {unknown}")
         target = _source_of(wiring.by_name, source)
+        if index.get(handle, source, collection_path) is None:
+            raise HTTPException(404, "not an indexed collection")
         path = f"{collection_path}/{collection.COLLECTION}" if collection_path else collection.COLLECTION
         updated = {**json.loads(target.read(path)), **changes}
         problems = collection.metadata_problems(updated)
@@ -166,6 +174,9 @@ def create_app(config: Path, db: Path, groups_header: str | None, groups: dict[s
     if not db.exists():
         index.build(db, by_name.values())
     app = FastAPI(title="Media Library", docs_url=None, redoc_url=None)
+    if groups_header is None:
+        # Every caller is administrator here, so a DNS-rebinding page must not reach the app under a foreign host name.
+        app.add_middleware(TrustedHostMiddleware, allowed_hosts=LOOPBACK_HOSTS)
     static = files("media_library").joinpath("static")
     app.mount("/static", StaticFiles(directory=str(static)), name="static")
     wiring = Wiring(db, by_name, _guard(groups_header, groups), _connector(db))

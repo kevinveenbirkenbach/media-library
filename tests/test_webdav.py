@@ -2,6 +2,8 @@ import io
 import json
 import threading
 import urllib.error
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from typing import ClassVar
 from wsgiref.simple_server import WSGIRequestHandler, make_server
 
 import pytest
@@ -71,6 +73,56 @@ def test_webdav_wrong_password_fails_loud(dav):
     url, _, _ = dav
     with pytest.raises(urllib.error.HTTPError, match="401"):
         list(sources.WebDavSource("cloud", url, TOKEN, "wrong").collections())
+
+
+class Redirecting(BaseHTTPRequestHandler):
+    seen: ClassVar[list] = []
+
+    def do_GET(self):
+        Redirecting.seen.append((self.path, self.headers.get("Authorization")))
+        self.send_response(302)
+        self.send_header("Location", "/elsewhere/a.png")
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+def test_webdav_never_follows_a_redirect_with_the_credentials():
+    Redirecting.seen = []
+    server = HTTPServer(("127.0.0.1", 0), Redirecting)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        source = sources.WebDavSource("cloud", f"http://127.0.0.1:{server.server_port}/dav/", TOKEN, PASSWORD)
+        with pytest.raises(urllib.error.HTTPError, match="302"):
+            source.read("a.png")
+    finally:
+        server.shutdown()
+    assert [path for path, _ in Redirecting.seen] == ["/dav/a.png"]
+
+
+class Listing:
+    def __init__(self, body):
+        self.body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self):
+        return self.body
+
+
+def test_webdav_listing_drops_hrefs_that_leave_the_share(monkeypatch):
+    hrefs = ["/dav/", "/dav/images/", "/dav/../outside/", "/dav/images/../../outside/", "/other/"]
+    body = ('<d:multistatus xmlns:d="DAV:">' + "".join(
+        f"<d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype>"
+        "</d:prop></d:propstat></d:response>" for href in hrefs) + "</d:multistatus>").encode()
+    source = sources.WebDavSource("cloud", "https://cloud.example.org/dav/", TOKEN, PASSWORD)
+    monkeypatch.setattr(source, "_request", lambda *_args, **_kwargs: Listing(body))
+    assert list(source._listing("")) == [("images", True)]
 
 
 @pytest.mark.parametrize("url", ["http://cloud.example.org/dav/", "http://localhost/dav/", "ftp://127.0.0.1/dav/", "file:///etc/"])

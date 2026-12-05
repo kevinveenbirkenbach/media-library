@@ -40,7 +40,8 @@ Search, filters, previews and metadata editing. Settings:
 | `ML_GROUP_VIEWER`, `ML_GROUP_EDITOR`, `ML_GROUP_ADMINISTRATOR` | group paths matched against `X-Forwarded-Groups` when `ML_OAUTH2=true` |
 
 Roles: `viewer` searches and previews, `editor` also edits metadata, `administrator` also rebuilds the index. Without
-OAuth2 every request is `administrator`, so `media-library serve` refuses any non-loopback address.
+OAuth2 every request is `administrator`, so `media-library serve` refuses any non-loopback address and the app answers
+only requests for the host names `localhost` and `127.0.0.1`.
 
 ### Local with Docker Compose
 
