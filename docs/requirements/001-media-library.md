@@ -77,38 +77,38 @@ flowchart TD
 
 ### Format
 
-- [ ] `media-library validate <collection>` exits 0 on a folder whose `collection.json` and `SHA256SUMS` match its
+- [x] `media-library validate <collection>` exits 0 on a folder whose `collection.json` and `SHA256SUMS` match its
       files, and exits 1 naming every missing, extra or changed file.
-- [ ] `collection.json` validates against the JSON Schema in the repository; `rights` accepts only SPDX ids or
+- [x] `collection.json` validates against the JSON Schema in the repository; `rights` accepts only SPDX ids or
       `LicenseRef-*`.
-- [ ] `sha256sum -c SHA256SUMS` passes in every collection the package writes.
+- [x] `sha256sum -c SHA256SUMS` passes in every collection the package writes.
 
 ### Sources
 
-- [ ] One config file lists any number of sources (`webdav`, `local`); credentials come from environment variables or
+- [x] One config file lists any number of sources (`webdav`, `local`); credentials come from environment variables or
       a local file, never from the config in git.
-- [ ] `media-library index` reads every source into an SQLite FTS5 index; a search for a tag, a title word or a licence
+- [x] `media-library index` reads every source into an SQLite FTS5 index; a search for a tag, a title word or a licence
       id returns the collection.
 
 ### Movie integration
 
-- [ ] `media-library export --from-dvc <movie repo> --sources <SOURCES.md>` copies every asset of the mapping table into
+- [x] `media-library export --from-dvc <movie repo> --sources <SOURCES.md>` copies every asset of the mapping table into
       its library folder and writes `collection.json` and `SHA256SUMS`; a second run changes nothing.
-- [ ] The movie build stays green after the library folder is renamed or deleted.
+- [x] The movie build stays green after the library folder is renamed or deleted.
 
 ### App
 
 - [ ] Search, filters (type, subject, tag, licence) and previews (image, video, audio, 3D as a rendered picture) work
       in the browser.
-- [ ] An `editor` changes tags and Dublin Core fields and the change lands in the source's `collection.json`; a
+- [x] An `editor` changes tags and Dublin Core fields and the change lands in the source's `collection.json`; a
       `viewer` gets 403 on every write route.
-- [ ] Groups come from the oauth2-proxy header `X-Forwarded-Groups`; without OAuth2 the app listens on `127.0.0.1`
+- [x] Groups come from the oauth2-proxy header `X-Forwarded-Groups`; without OAuth2 the app listens on `127.0.0.1`
       only.
 - [ ] The CSS uses the designer variables and `--cosmos-*`; light and dark screenshots go to the operator.
 
 ### Deploy
 
-- [ ] `docker compose up` serves the app with a local source within 60 s.
+- [x] `docker compose up` serves the app with a local source within 60 s.
 - [ ] Role `web-app-cst-media-library` passes the core role lints and deploys in the local stack behind oauth2 with
       `allowed_groups` from `rbac_group_path`.
 
