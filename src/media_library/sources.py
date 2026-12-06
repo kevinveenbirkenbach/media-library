@@ -12,7 +12,7 @@ import tomllib
 import urllib.parse
 import urllib.request
 import weakref
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -30,6 +30,9 @@ PROGRESS_BYTES = 64 << 10
 PROGRESS_SECONDS = 60
 STREAM_RATE = 64 << 10
 FOLDER_LIMIT = 10_000
+PATH_LIMIT = 4096
+HREF_CHARS = 3 * PATH_LIMIT
+CRAWL_BYTES = 16 << 20
 STREAM_SLOTS = 8
 
 
@@ -134,10 +137,40 @@ def _in_time(name: str, deadline: float) -> None:
         raise TimeoutError(f"listing source {name!r} passed its deadline")
 
 
-def _counted(name: str, found: int) -> int:
-    if found > FOLDER_LIMIT:
-        raise ValueError(f"source {name!r} has more than {FOLDER_LIMIT} folders")
-    return found
+@dataclass
+class _Crawl:
+    """Args:
+        name: the source's name, for error messages.
+        pending: folder paths queued and not yet listed, holding at most CRAWL_BYTES; starts with the root "".
+        folders: folders queued so far, at most FOLDER_LIMIT.
+        held: bytes of the pending paths.
+    """
+
+    name: str
+    pending: list[str] = field(default_factory=lambda: [""])
+    folders: int = 1
+    held: int = 0
+
+    def queue(self, path: str) -> None:
+        if len(path.encode(errors="surrogateescape")) > PATH_LIMIT:
+            raise ValueError(f"source {self.name!r} has a path longer than {PATH_LIMIT} bytes")
+        self.folders += 1
+        self.held += len(path)
+        if self.folders > FOLDER_LIMIT:
+            raise ValueError(f"source {self.name!r} has more than {FOLDER_LIMIT} folders")
+        if self.held > CRAWL_BYTES:
+            raise ValueError(f"source {self.name!r} queues more than {CRAWL_BYTES} bytes of folder paths")
+        self.pending.append(path)
+
+    def walk(self, deadline: float) -> Iterator[str]:
+        """Returns:
+            Each pending folder, depth first, until none is left; raises TimeoutError past deadline.
+        """
+        while self.pending:
+            path = self.pending.pop()
+            self.held -= len(path)
+            _in_time(self.name, deadline)
+            yield path
 
 
 def _capped(response, limit: int) -> bytes:
@@ -161,11 +194,14 @@ class Body:
         chunks: the bytes to send.
         status: 200, or 206 for a byte range.
         headers: Accept-Ranges, Content-Length and Content-Range as far as known.
+        close: closes the file or answer and frees the source's stream slot; safe to call more than once, and called
+            when chunks is collected.
     """
 
     chunks: Iterator[bytes]
     status: int
     headers: dict[str, str]
+    close: Callable[[], None]
 
 
 RANGE = re.compile(r"bytes=(\d*)-(\d*)")
@@ -194,6 +230,28 @@ def _chunks(handle, remaining: int | None) -> Iterator[bytes]:
             yield block
 
 
+def _slotted(slots: threading.BoundedSemaphore, name: str,
+             start: Callable[[], tuple[Iterator[bytes], int, dict[str, str], Callable[[], None]]]) -> Body:
+    if not slots.acquire(blocking=False):
+        raise SourceBusy(f"source {name!r} already streams {STREAM_SLOTS} files")
+    try:
+        chunks, status, headers, closing = start()
+    except BaseException:
+        slots.release()
+        raise
+    gate = threading.Lock()
+
+    def close() -> None:
+        if gate.acquire(blocking=False):
+            try:
+                closing()
+            finally:
+                slots.release()
+
+    weakref.finalize(chunks, close)
+    return Body(chunks, status, headers, close)
+
+
 def _paced(response) -> Iterator[bytes]:
     with response:
         start, received = time.monotonic(), 0
@@ -211,40 +269,66 @@ def _paced(response) -> Iterator[bytes]:
 class LocalSource:
     name: str
     root: Path
+    slots: threading.BoundedSemaphore = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self):
+        self.slots = threading.BoundedSemaphore(STREAM_SLOTS)
 
     @property
     def origin(self) -> str:
         return f"local:{self.root}"
 
     def collections(self, deadline: float) -> Iterator[tuple[str, dict | None]]:
-        found = 0
-        for folder, folders, names in os.walk(self.root):
-            _in_time(self.name, deadline)
-            found = _counted(self.name, found + 1)
-            folders.sort()
-            if COLLECTION not in names:
-                continue
-            parent = Path(folder).relative_to(self.root).as_posix()
-            relative = COLLECTION if parent == "." else f"{parent}/{COLLECTION}"
-            try:
-                data = _parse(read_beneath(self.root, relative, METADATA_LIMIT))
-            except (OSError, ValueError):
-                data = None
-            yield ("" if parent == "." else parent), data
+        crawl = _Crawl(self.name)
+        for folder in crawl.walk(deadline):
+            if self._scan(folder, crawl, deadline):
+                relative = f"{folder}/{COLLECTION}" if folder else COLLECTION
+                try:
+                    data = _parse(read_beneath(self.root, relative, METADATA_LIMIT))
+                except (OSError, ValueError):
+                    data = None
+                yield folder, data
+
+    def _scan(self, folder: str, crawl: _Crawl, deadline: float) -> bool:
+        """Returns:
+            Whether folder holds a collection.json; its subfolders are queued on crawl as they are read, an
+            unreadable folder holds nothing.
+        """
+        holds = False
+        try:
+            with os.scandir(self.root / folder) as entries:
+                for entry in entries:
+                    _in_time(self.name, deadline)
+                    if entry.is_dir(follow_symlinks=False):
+                        crawl.queue(f"{folder}/{entry.name}" if folder else entry.name)
+                    elif entry.name == COLLECTION:
+                        holds = True
+        except TimeoutError:
+            raise
+        except OSError:
+            return False
+        return holds
 
     def read(self, path: str) -> bytes:
         return read_beneath(self.root, path, METADATA_LIMIT)
 
     def stream(self, path: str, byte_range: str | None) -> Body:
+        return _slotted(self.slots, self.name, lambda: self._open(path, byte_range))
+
+    def _open(self, path: str, byte_range: str | None):
         handle = os.fdopen(open_beneath(self.root, path, READ), "rb")
-        size = os.fstat(handle.fileno()).st_size
-        span = _span(byte_range, size)
-        start, end = span if span is not None else (0, size - 1)
-        handle.seek(start)
+        try:
+            size = os.fstat(handle.fileno()).st_size
+            span = _span(byte_range, size)
+            start, end = span if span is not None else (0, size - 1)
+            handle.seek(start)
+        except BaseException:
+            handle.close()
+            raise
         headers = {"Accept-Ranges": "bytes", "Content-Length": str(end - start + 1)}
         if span:
             headers["Content-Range"] = f"bytes {start}-{end}/{size}"
-        return Body(_chunks(handle, end - start + 1), 206 if span else 200, headers)
+        return _chunks(handle, end - start + 1), 206 if span else 200, headers, handle.close
 
     def write_text(self, path: str, text: str) -> None:
         write_beneath(self.root, path, text.encode())
@@ -291,7 +375,10 @@ class WebDavSource:
         parent = PurePosixPath(folder).as_posix()
         children = set()
         for entry in tree.iter(f"{DAV}response"):
-            href = urllib.parse.unquote(urllib.parse.urlparse(entry.findtext(f"{DAV}href")).path)
+            raw = entry.findtext(f"{DAV}href") or ""
+            if len(raw) > HREF_CHARS:
+                raise ValueError(f"source {self.name!r}: {folder!r} lists an href above {HREF_CHARS} characters")
+            href = urllib.parse.unquote(urllib.parse.urlparse(raw).path)
             if not href.startswith(base):
                 continue
             try:
@@ -303,14 +390,11 @@ class WebDavSource:
         return children
 
     def collections(self, deadline: float) -> Iterator[tuple[str, dict | None]]:
-        pending, found = [""], 1
-        while pending:
-            folder = pending.pop()
-            _in_time(self.name, deadline)
+        crawl = _Crawl(self.name)
+        for folder in crawl.walk(deadline):
             for path, is_dir in sorted(self._listing(folder)):
                 if is_dir:
-                    found = _counted(self.name, found + 1)
-                    pending.append(path + "/")
+                    crawl.queue(path + "/")
                 elif PurePosixPath(path).name == COLLECTION:
                     parent = PurePosixPath(path).parent.as_posix()
                     _in_time(self.name, deadline)
@@ -325,19 +409,14 @@ class WebDavSource:
             return _capped(response, METADATA_LIMIT)
 
     def stream(self, path: str, byte_range: str | None) -> Body:
-        if not self.slots.acquire(blocking=False):
-            raise SourceBusy(f"source {self.name!r} already streams {STREAM_SLOTS} files")
+        return _slotted(self.slots, self.name, lambda: self._open(path, byte_range))
+
+    def _open(self, path: str, byte_range: str | None):
         forwarded = byte_range if byte_range and RANGE.fullmatch(byte_range) else None
-        try:
-            response = self._request("GET", safe(path), headers={"Range": forwarded} if forwarded else None)
-        except BaseException:
-            self.slots.release()
-            raise
+        response = self._request("GET", safe(path), headers={"Range": forwarded} if forwarded else None)
         headers = {key: response.headers[key] for key in ("Accept-Ranges", "Content-Length", "Content-Range")
                    if key in response.headers}
-        chunks = _paced(response)
-        weakref.finalize(chunks, self.slots.release)
-        return Body(chunks, response.status, headers)
+        return _paced(response), response.status, headers, response.close
 
     def write_text(self, path: str, text: str) -> None:
         self._request("PUT", safe(path), data=text.encode()).close()

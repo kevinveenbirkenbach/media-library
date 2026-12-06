@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,6 +19,8 @@ SOURCE_SECONDS = 900
 SEARCH_BYTES = 16 << 20
 FACET_LIMIT = 1000
 QUERY_TOKENS = 16
+QUERY_CHARS = 1024
+WAL_LIMIT = "PRAGMA journal_size_limit=16777216"
 LOG_LIMIT = 100
 PROGRESS_OPCODES = 10_000
 WRITE_SECONDS = 30
@@ -36,10 +39,38 @@ CREATE TABLE IF NOT EXISTS origins (source TEXT PRIMARY KEY, origin TEXT NOT NUL
 CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(title, creator, description, subject, tags, rights, files);
 """
 _BUILDING = threading.Lock()
+_PROBE = sqlite3.connect(":memory:", check_same_thread=False, isolation_level=None)
+_PROBE.executescript("CREATE VIRTUAL TABLE probe USING fts5(text);"
+                     "CREATE VIRTUAL TABLE probe_terms USING fts5vocab(probe, instance);")
+_PROBING = threading.Lock()
 
 
 class BuildRunning(Exception):
     pass
+
+
+@contextmanager
+def exclusive() -> Iterator[None]:
+    """Raises:
+        BuildRunning: while build() holds the lock.
+    """
+    if not _BUILDING.acquire(blocking=False):
+        raise BuildRunning("an index build is running")
+    try:
+        yield
+    finally:
+        _BUILDING.release()
+
+
+def _checkpoint(connection: sqlite3.Connection) -> None:
+    path = connection.execute("PRAGMA database_list").fetchone()[2]
+    # TRUNCATE waits for every reader through the busy handler; with timeout 0 it checkpoints what it can, like PASSIVE.
+    checkpoint = sqlite3.connect(path, timeout=0)
+    try:
+        checkpoint.execute(WAL_LIMIT)
+        checkpoint.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    finally:
+        checkpoint.close()
 
 
 def _layout(path: str) -> tuple[str | None, str | None]:
@@ -52,13 +83,15 @@ def _layout(path: str) -> tuple[str | None, str | None]:
 def connect(db: Path, seconds: float | None = None) -> sqlite3.Connection:
     """Args:
         db: SQLite file in WAL mode, so readers never block a writer's commit; created with the schema when
-            missing. A write waits up to WRITE_SECONDS for another writer.
+            missing. A write waits up to WRITE_SECONDS for another writer. Every write ends with a truncating
+            checkpoint; a log a reader kept from truncating is cut to WAL_LIMIT at the next checkpoint that resets it.
         seconds: every statement on the connection is interrupted (sqlite3.OperationalError) once this many seconds
             have passed since it was opened; None sets no deadline.
     """
     connection = sqlite3.connect(db, timeout=WRITE_SECONDS, check_same_thread=False)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute(WAL_LIMIT)
     connection.executescript(SCHEMA)
     if seconds is not None:
         deadline = time.monotonic() + seconds
@@ -115,6 +148,7 @@ def _refresh(connection: sqlite3.Connection, source: Source) -> None:
             connection.execute("INSERT INTO origins (source, origin) VALUES (?, ?)", (source.name, source.origin))
             for path, text in found:
                 _insert(connection, source.name, path, json.loads(text))
+        _checkpoint(connection)
     except (OSError, ValueError, http.client.HTTPException, sqlite3.OperationalError) as error:
         print(f"kept the previous rows of {source.name}: {error}", file=sys.stderr)
 
@@ -194,6 +228,7 @@ def upsert(connection: sqlite3.Connection, source: str, path: str, data: dict) -
             connection.execute("DELETE FROM items WHERE collection = ?", (old["id"],))
             connection.execute("DELETE FROM collections WHERE id = ?", (old["id"],))
         _insert(connection, source, path, data)
+    _checkpoint(connection)
 
 
 def indexed(connection: sqlite3.Connection, source: str, path: str) -> bool:
@@ -222,13 +257,22 @@ def facets(connection: sqlite3.Connection) -> dict[str, list[str]]:
     }
 
 
+def _fts_tokens(text: str) -> int:
+    with _PROBING:
+        _PROBE.execute("DELETE FROM probe")
+        _PROBE.execute("INSERT INTO probe (text) VALUES (?)", (text,))
+        return _PROBE.execute("SELECT count(*) FROM probe_terms").fetchone()[0]
+
+
 def _match(query: str) -> str:
     """Returns:
         One FTS5 phrase per whitespace-separated term, made of the term's letter and digit runs; empty when no term
-        has any. Raises ValueError above QUERY_TOKENS runs.
+        has any. Raises ValueError above QUERY_CHARS characters or above QUERY_TOKENS tokens as FTS5 splits them.
     """
+    if len(query) > QUERY_CHARS:
+        raise ValueError(f"the query is longer than {QUERY_CHARS} characters")
     phrases = [phrase for phrase in dict.fromkeys(" ".join(TOKEN.findall(term)) for term in query.split()) if phrase]
-    if sum(len(phrase.split()) for phrase in phrases) > QUERY_TOKENS:
+    if _fts_tokens(" ".join(phrases)) > QUERY_TOKENS:
         raise ValueError(f"the query has more than {QUERY_TOKENS} words")
     return " ".join(f'"{phrase}"' for phrase in phrases)
 

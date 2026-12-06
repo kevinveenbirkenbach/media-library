@@ -1,3 +1,4 @@
+import itertools
 import json
 import threading
 import time
@@ -80,6 +81,17 @@ def test_editor_edit_lands_in_collection_json_and_index(setup):
     assert collection.validate(folder) == []
     found = web.get("/api/search", params={"q": "sunrise"}, headers=as_group("viewer")).json()
     assert [row["title"] for row in found] == ["Lake at dawn"]
+
+
+def test_an_edit_during_a_build_gets_503_and_writes_nothing(setup):
+    web = client(setup, oauth2=True)
+    _, _, folder = setup
+    before = (folder / "collection.json").read_bytes()
+    with index._BUILDING:
+        response = web.put("/api/collection/local", params={"collection_path": PATH}, json={"title": "Racing"},
+                           headers=as_group("editor"))
+    assert response.status_code == 503
+    assert (folder / "collection.json").read_bytes() == before
 
 
 @pytest.mark.parametrize("body", [{"items": []}, {"rights": "Higgsfield"}, {"date": "yesterday"}])
@@ -210,33 +222,66 @@ def test_start_drops_rows_of_a_source_moved_elsewhere_before_it_serves(setup, mo
     assert response.status_code == 404
 
 
+def paced(chunks, closed):
+    return app_module._Paced(sources.Body(chunks, 200, {}, lambda: closed.append(True)), "image/png", {})
+
+
 def test_a_client_that_stops_reading_loses_its_stream(monkeypatch):
     monkeypatch.setattr(sources, "PROGRESS_SECONDS", 0.1)
-    sent = []
+    sent, closed = [], []
 
     async def send(message):
         sent.append(message)
         if len(sent) > 2:
             await anyio.sleep_forever()
 
-    response = app_module._Paced(iter([b"a", b"b", b"c"]))
     started = time.monotonic()
     with pytest.raises(TimeoutError):
-        anyio.run(response.stream_response, send)
+        anyio.run(paced(iter([b"a", b"b", b"c"]), closed).stream_response, send)
     assert time.monotonic() - started < 5
+    assert closed == [True]
 
 
 def test_a_client_that_reads_steadily_but_below_the_rate_floor_loses_its_stream(monkeypatch):
     monkeypatch.setattr(sources, "PROGRESS_SECONDS", 0.1)
-    sent = []
+    sent, closed = [], []
 
     async def send(message):
         sent.append(message)
         await anyio.sleep(0.05)
 
     with pytest.raises(TimeoutError, match="slower than"):
-        anyio.run(app_module._Paced(iter([b"a"] * 100)).stream_response, send)
+        anyio.run(paced(iter([b"a"] * 100), closed).stream_response, send)
     assert len(sent) < 10
+    assert closed == [True]
+
+
+def test_a_fast_start_buys_no_credit_for_a_slow_tail(monkeypatch):
+    monkeypatch.setattr(sources, "PROGRESS_SECONDS", 0.1)
+    sent, closed = [], []
+
+    async def send(message):
+        sent.append(message)
+        if len(sent) > 2:
+            await anyio.sleep(0.05)
+
+    chunks = itertools.chain([b"x" * (1 << 20)], itertools.repeat(b"a", 400))
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match="slower than"):
+        anyio.run(paced(chunks, closed).stream_response, send)
+    assert time.monotonic() - started < 5
+    assert closed == [True]
+
+
+def test_a_finished_stream_closes_its_body():
+    sent, closed = [], []
+
+    async def send(message):
+        sent.append(message)
+
+    anyio.run(paced(iter([b"a"]), closed).stream_response, send)
+    assert [message.get("body") for message in sent] == [None, b"a", b""]
+    assert closed == [True]
 
 
 def test_searches_beyond_the_slots_get_503(setup):

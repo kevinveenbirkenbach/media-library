@@ -24,7 +24,7 @@ from media_library import collection, index, rbac, sources
 EDITABLE = ("title", "creator", "date", "description", "subject", "tags", "rights")
 # The media type comes from whoever wrote the share, so an HTML or SVG asset must not run script on the app's origin.
 UNTRUSTED_FILE = {"Content-Security-Policy": "sandbox", "X-Content-Type-Options": "nosniff",
-                  "Cross-Origin-Resource-Policy": "same-origin"}
+                  "Cross-Origin-Resource-Policy": "same-origin", "X-Accel-Buffering": "no"}
 INLINE = frozenset({
     "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/bmp",
     "video/mp4", "video/webm", "video/ogg", "video/quicktime",
@@ -137,7 +137,7 @@ def _index_errors() -> Iterator[None]:
         yield
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
-    except sqlite3.OperationalError as error:
+    except (sqlite3.OperationalError, index.BuildRunning) as error:
         raise HTTPException(503, "the index is busy, try again") from error
 
 
@@ -169,17 +169,31 @@ def _read_routes(app: FastAPI, document: Traversable, oauth2: bool, wiring: Wiri
 
 
 class _Paced(StreamingResponse):
+    def __init__(self, body: sources.Body, media_type: str, headers: dict[str, str]):
+        """Args:
+            body: the source's stream; its close runs once the response ends, however it ends.
+            media_type, headers: sent with the body's status and headers.
+        """
+        super().__init__(body.chunks, status_code=body.status, media_type=media_type,
+                         headers={**body.headers, **headers})
+        self.close = body.close
+
     async def stream_response(self, send) -> None:
-        await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
-        started, sent = time.monotonic(), 0
-        async for chunk in self.body_iterator:
-            with anyio.fail_after(sources.PROGRESS_SECONDS):
-                await send({"type": "http.response.body", "body": chunk, "more_body": True})
-            sent += len(chunk)
-            elapsed = time.monotonic() - started
-            if elapsed > sources.PROGRESS_SECONDS and sent < sources.STREAM_RATE * elapsed:
-                raise TimeoutError(f"the client reads slower than {sources.STREAM_RATE} bytes per second")
-        await send({"type": "http.response.body", "body": b"", "more_body": False})
+        try:
+            await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
+            window, sent = time.monotonic(), 0
+            async for chunk in self.body_iterator:
+                with anyio.fail_after(sources.PROGRESS_SECONDS):
+                    await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                sent += len(chunk)
+                elapsed = time.monotonic() - window
+                if elapsed > sources.PROGRESS_SECONDS:
+                    if sent < sources.STREAM_RATE * elapsed:
+                        raise TimeoutError(f"the client reads slower than {sources.STREAM_RATE} bytes per second")
+                    window, sent = time.monotonic(), 0
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+        finally:
+            self.close()
 
 
 def _file_route(app: FastAPI, wiring: Wiring) -> None:
@@ -199,7 +213,7 @@ def _file_route(app: FastAPI, wiring: Wiring) -> None:
         except (OSError, ValueError, http.client.HTTPException) as error:
             raise HTTPException(404, "the item cannot be read from its source") from error
         media_type, headers = _file_headers(stored)
-        return _Paced(body.chunks, status_code=body.status, media_type=media_type, headers={**body.headers, **headers})
+        return _Paced(body, media_type, headers)
 
 
 def _file_headers(media_type: str) -> tuple[str, dict[str, str]]:
@@ -218,15 +232,16 @@ def _apply_edit(wiring: Wiring, handle: sqlite3.Connection, source: str, collect
     if not index.indexed(handle, source, collection_path):
         raise HTTPException(404, "not an indexed collection")
     path = f"{collection_path}/{collection.COLLECTION}" if collection_path else collection.COLLECTION
-    updated = {**json.loads(target.read(path)), **changes}
-    problems = collection.metadata_problems(updated)
-    if problems:
-        raise HTTPException(422, problems)
-    text = json.dumps(updated, indent=2, ensure_ascii=False) + "\n"
-    if len(text.encode()) > collection.METADATA_LIMIT:
-        raise HTTPException(413, f"{collection.COLLECTION} would exceed {collection.METADATA_LIMIT} bytes")
-    target.write_text(path, text)
-    index.upsert(handle, source, collection_path, updated)
+    with index.exclusive():
+        updated = {**json.loads(target.read(path)), **changes}
+        problems = collection.metadata_problems(updated)
+        if problems:
+            raise HTTPException(422, problems)
+        text = json.dumps(updated, indent=2, ensure_ascii=False) + "\n"
+        if len(text.encode()) > collection.METADATA_LIMIT:
+            raise HTTPException(413, f"{collection.COLLECTION} would exceed {collection.METADATA_LIMIT} bytes")
+        target.write_text(path, text)
+        index.upsert(handle, source, collection_path, updated)
     return updated
 
 

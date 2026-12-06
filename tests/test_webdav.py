@@ -133,6 +133,9 @@ class Listing:
         block, self.body = self.body[:size], self.body[size:]
         return block
 
+    def close(self):
+        self.closed = True
+
 
 def multistatus(hrefs):
     return ('<d:multistatus xmlns:d="DAV:">' + "".join(
@@ -269,6 +272,35 @@ def test_webdav_listing_drops_hrefs_that_leave_the_share(monkeypatch):
     monkeypatch.setattr(sources, "METADATA_LIMIT", len(body) - 1)
     with pytest.raises(ValueError, match="larger than"):
         list(source._listing(""))
+
+
+def test_webdav_listing_with_an_overlong_href_is_a_failed_listing(monkeypatch):
+    source = sources.WebDavSource("cloud", "https://cloud.example.org/dav/", TOKEN, PASSWORD)
+    monkeypatch.setattr(source, "_request", lambda *_args, **_kwargs: Listing(multistatus(["/dav/", "/dav/a/"])))
+    assert list(source._listing("")) == [("a", True)]
+    monkeypatch.setattr(sources, "HREF_CHARS", len("/dav/a/") - 1)
+    with pytest.raises(ValueError, match="href above"):
+        source._listing("")
+
+
+def test_webdav_crawl_stops_above_its_queue_budget(monkeypatch):
+    listings = {"": ["/dav/a/", "/dav/b/"], "a/": [], "b/": []}
+    source = sources.WebDavSource("cloud", "https://cloud.example.org/dav/", TOKEN, PASSWORD)
+    monkeypatch.setattr(source, "_request", lambda _method, folder, **_kwargs: Listing(multistatus(listings[folder])))
+    monkeypatch.setattr(sources, "CRAWL_BYTES", len("a/") + len("b/") - 1)
+    with pytest.raises(ValueError, match="queues more than"):
+        list(source.collections(time.monotonic() + 60))
+
+
+def test_webdav_stream_close_frees_its_slot_and_closes_the_answer(monkeypatch):
+    monkeypatch.setattr(sources, "STREAM_SLOTS", 1)
+    source = sources.WebDavSource("cloud", "https://cloud.example.org/dav/", TOKEN, PASSWORD)
+    answer = Listing(b"data")
+    monkeypatch.setattr(source, "_request", lambda *_args, **_kwargs: answer)
+    first = source.stream("a.png", None)
+    first.close()
+    assert answer.closed
+    assert list(source.stream("b.png", None).chunks) == [b"data"]
 
 
 @pytest.mark.parametrize("url", ["http://cloud.example.org/dav/", "http://localhost/dav/", "ftp://127.0.0.1/dav/", "file:///etc/"])

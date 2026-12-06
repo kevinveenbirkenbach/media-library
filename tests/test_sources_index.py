@@ -128,6 +128,30 @@ def test_a_local_walk_stops_at_its_deadline_and_folder_limit(library, monkeypatc
         list(source.collections(time.monotonic() + 60))
 
 
+def test_a_local_walk_stops_above_its_path_and_queue_budgets(library, monkeypatch):
+    _, config, _ = library
+    source = sources.load(config)[0]
+    monkeypatch.setattr(sources, "PATH_LIMIT", len("images/beavers"))
+    with pytest.raises(ValueError, match="longer than"):
+        list(source.collections(time.monotonic() + 60))
+    monkeypatch.setattr(sources, "PATH_LIMIT", 4096)
+    monkeypatch.setattr(sources, "CRAWL_BYTES", len("images") + len("videos") - 1)
+    with pytest.raises(ValueError, match="queues more than"):
+        list(source.collections(time.monotonic() + 60))
+
+
+def test_a_local_source_streams_at_most_its_slots_and_close_frees_one(tmp_path, monkeypatch):
+    (tmp_path / "a.png").write_bytes(b"data")
+    monkeypatch.setattr(sources, "STREAM_SLOTS", 1)
+    source = sources.LocalSource("local", tmp_path)
+    first = source.stream("a.png", None)
+    with pytest.raises(sources.SourceBusy):
+        source.stream("a.png", None)
+    first.close()
+    first.close()
+    assert list(source.stream("a.png", None).chunks) == [b"data"]
+
+
 def test_a_reader_holding_a_statement_never_aborts_a_build(library):
     _, config, db = library
     reader = index.connect(db, 60)
@@ -219,6 +243,38 @@ def test_a_query_above_the_word_budget_is_refused(library, query):
         index.search(library[0], index.Filters(query))
 
 
+def test_the_word_budget_counts_tokens_as_fts5_splits_them(library):
+    query = "png\N{NEW TAI LUE VOWEL SIGN VOWEL SHORTENER}" * 16 + "png"
+    assert len(index.TOKEN.findall(query)) == 1
+    with pytest.raises(ValueError, match="words"):
+        index.search(library[0], index.Filters(query))
+
+
+def test_a_query_above_the_length_budget_is_refused_before_it_is_split(library, monkeypatch):
+    monkeypatch.setattr(index, "TOKEN", None)
+    with pytest.raises(ValueError, match="longer than"):
+        index.search(library[0], index.Filters("!" * (index.QUERY_CHARS + 1)))
+
+
+def test_writes_truncate_the_log_once_no_reader_holds_it(library):
+    connection, _, db = library
+    wal = db.with_name(db.name + "-wal")
+    first = index.search(connection, index.Filters())[0]
+    document = {key: value for key, value in first.items() if key not in ("store", "path", "kind", "layout_subject")}
+    reader = index.connect(db, 60)
+    cursor = reader.execute("SELECT id FROM collections")
+    cursor.fetchone()
+    started = time.monotonic()
+    for number in range(20):
+        index.upsert(connection, "local", first["path"], {**document, "description": "x" * 4096 + str(number)})
+    assert time.monotonic() - started < 5
+    assert wal.stat().st_size > 0
+    cursor.close()
+    reader.close()
+    index.upsert(connection, "local", first["path"], document)
+    assert wal.stat().st_size == 0
+
+
 def test_repeated_and_punctuation_only_terms_cost_nothing(library):
     connection = library[0]
     assert paths(index.search(connection, index.Filters(" ".join(["lake"] * 50)))) == [
@@ -287,6 +343,25 @@ def test_local_source_never_writes_through_a_hard_link(tmp_path):
     with pytest.raises(OSError):
         source.write_text("linked.txt", "overwritten")
     assert (tmp_path / "secret.txt").read_text() == "no"
+
+
+def test_a_failed_write_keeps_the_old_document_and_leaves_no_temporary_file(tmp_path, monkeypatch):
+    (tmp_path / "collection.json").write_text("old")
+    (tmp_path / "collection.json").chmod(0o600)
+    source = sources.LocalSource("local", tmp_path)
+
+    def fail(_handle):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", fail)
+        with pytest.raises(OSError, match="disk full"):
+            source.write_text("collection.json", "new")
+    assert [path.name for path in tmp_path.iterdir()] == ["collection.json"]
+    assert (tmp_path / "collection.json").read_text() == "old"
+    source.write_text("collection.json", "new")
+    assert (tmp_path / "collection.json").read_text() == "new"
+    assert (tmp_path / "collection.json").stat().st_mode & 0o777 == 0o600
 
 
 @pytest.mark.parametrize("path", ["../x", "/etc/passwd", "a/../../x", "", "a\\..\\..\\x"])

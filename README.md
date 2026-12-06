@@ -48,8 +48,13 @@ Raster images, video and audio open in the browser; every other file, SVG includ
 `/api` request is refused (403) when the browser marks it as coming from another site (`Sec-Fetch-Site`), and files
 carry `Cross-Origin-Resource-Policy: same-origin`.
 
-Load limits: two searches run at once (a third gets 503), one edit at a time (another gets 429) with a body of at most
-1 MiB (413 above), and a download ends when the client reads slower than 64 KiB/s on average after its first minute.
+Load limits: at most 100 open connections; two searches run at once (a third gets 503), a query holds at most 1024
+characters and 16 words (422 above); one edit at a time (another gets 429, one during an index rebuild 503) with a body
+of at most 1 MiB (413 above); each source streams at most 8 files at once (503 above), and a download ends when the
+client reads slower than 64 KiB/s over any minute.
+
+An edit replaces `collection.json` by writing a new file beside it and renaming it over the old one, so the app's user
+(`nobody` in the image) needs write permission on each collection folder, not only on the file.
 
 ### Local with Docker Compose
 
