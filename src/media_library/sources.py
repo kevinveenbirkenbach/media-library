@@ -4,6 +4,7 @@ import ipaddress
 import json
 import os
 import re
+import time
 import tomllib
 import urllib.parse
 import urllib.request
@@ -19,6 +20,10 @@ from media_library.paths import READ, open_beneath, read_beneath, safe, write_be
 
 DAV = "{DAV:}"
 CHUNK = 1 << 20
+READ_SECONDS = 120
+PROGRESS_BYTES = 64 << 10
+PROGRESS_SECONDS = 60
+FOLDER_LIMIT = 10_000
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -59,10 +64,18 @@ def _parse(raw: bytes) -> dict | None:
 
 
 def _capped(response, limit: int) -> bytes:
-    data = response.read(limit + 1)
+    deadline = time.monotonic() + READ_SECONDS
+    data = bytearray()
+    while len(data) <= limit:
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"answer took longer than {READ_SECONDS} s")
+        block = response.read1(min(CHUNK, limit + 1 - len(data)))
+        if not block:
+            break
+        data += block
     if len(data) > limit:
         raise ValueError(f"answer is larger than {limit} bytes")
-    return data
+    return bytes(data)
 
 
 @dataclass(frozen=True)
@@ -101,6 +114,19 @@ def _chunks(handle, remaining: int | None) -> Iterator[bytes]:
                 return
             if remaining is not None:
                 remaining -= len(block)
+            yield block
+
+
+def _paced(response) -> Iterator[bytes]:
+    with response:
+        start, received = time.monotonic(), 0
+        while block := response.read1(CHUNK):
+            received += len(block)
+            now = time.monotonic()
+            if now - start > PROGRESS_SECONDS:
+                if received < PROGRESS_BYTES:
+                    raise TimeoutError(f"download sent less than {PROGRESS_BYTES} bytes in {PROGRESS_SECONDS} s")
+                start, received = now, 0
             yield block
 
 
@@ -180,11 +206,14 @@ class WebDavSource:
         return children
 
     def collections(self) -> Iterator[tuple[str, dict | None]]:
-        pending = [""]
+        pending, found = [""], 1
         while pending:
             folder = pending.pop()
             for path, is_dir in sorted(self._listing(folder)):
                 if is_dir:
+                    found += 1
+                    if found > FOLDER_LIMIT:
+                        raise ValueError(f"source {self.name!r} has more than {FOLDER_LIMIT} folders")
                     pending.append(path + "/")
                 elif PurePosixPath(path).name == COLLECTION:
                     parent = PurePosixPath(path).parent.as_posix()
@@ -202,7 +231,7 @@ class WebDavSource:
         response = self._request("GET", safe(path), headers={"Range": byte_range} if byte_range else None)
         headers = {key: response.headers[key] for key in ("Accept-Ranges", "Content-Length", "Content-Range")
                    if key in response.headers}
-        return Body(_chunks(response, None), response.status, headers)
+        return Body(_paced(response), response.status, headers)
 
     def write_text(self, path: str, text: str) -> None:
         self._request("PUT", safe(path), data=text.encode()).close()

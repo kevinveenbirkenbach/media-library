@@ -111,12 +111,12 @@ def _source_of(by_name: dict[str, sources.Source], name: str) -> sources.Source:
     return by_name[name]
 
 
-def _read_routes(app: FastAPI, static: Traversable, oauth2: bool, wiring: Wiring) -> None:
+def _read_routes(app: FastAPI, document: Traversable, oauth2: bool, wiring: Wiring) -> None:
     need, connection = wiring.need, wiring.connection
 
     @app.get("/", response_class=HTMLResponse)
     def page(_: str = Depends(need("viewer"))):
-        return HTMLResponse(static.joinpath("index.html").read_text(), headers=PAGE_HEADERS)
+        return HTMLResponse(document.read_text(), headers=PAGE_HEADERS)
 
     @app.get("/api/me")
     def me(current: str = Depends(need("viewer"))):
@@ -213,10 +213,9 @@ def create_app(config: Path, db: Path, groups_header: str | None, groups: dict[s
     if groups_header is None:
         # Every caller is administrator here, so a DNS-rebinding page must not reach the app under a foreign host name.
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=LOOPBACK_HOSTS)
-    static = files("media_library").joinpath("static")
-    app.mount("/static", StaticFiles(directory=str(static)), name="static")
+    app.mount("/static", StaticFiles(directory=str(files("media_library").joinpath("static"))), name="static")
     wiring = Wiring(db, by_name, _guard(groups_header, groups, proxy), _connector(db))
-    _read_routes(app, static, groups_header is not None, wiring)
+    _read_routes(app, files("media_library").joinpath("page.html"), groups_header is not None, wiring)
     _file_route(app, wiring)
     _write_routes(app, wiring)
     return app

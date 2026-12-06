@@ -118,7 +118,7 @@ def test_webdav_never_follows_a_redirect_with_the_credentials():
 
 class Listing:
     def __init__(self, body):
-        self.body = body
+        self.body, self.status, self.headers = body, 200, {}
 
     def __enter__(self):
         return self
@@ -126,8 +126,9 @@ class Listing:
     def __exit__(self, *args):
         return False
 
-    def read(self, size):
-        return self.body[:size]
+    def read1(self, size):
+        block, self.body = self.body[:size], self.body[size:]
+        return block
 
 
 def multistatus(hrefs):
@@ -152,6 +153,32 @@ def test_webdav_crawl_lists_every_folder_once(monkeypatch):
     monkeypatch.setattr(source, "_request", answer)
     assert list(source.collections()) == []
     assert sorted(calls) == ["", "a/", "a/b/"]
+
+
+def test_webdav_crawl_stops_above_the_folder_limit(monkeypatch):
+    listings = {"": ["/dav/a/"], "a/": ["/dav/a/b/"], "a/b/": ["/dav/a/b/c/"], "a/b/c/": []}
+    source = sources.WebDavSource("cloud", "https://cloud.example.org/dav/", TOKEN, PASSWORD)
+    monkeypatch.setattr(source, "_request", lambda _method, folder, **_kwargs: Listing(multistatus(listings[folder])))
+    monkeypatch.setattr(sources, "FOLDER_LIMIT", 2)
+    with pytest.raises(ValueError, match="more than 2 folders"):
+        list(source.collections())
+
+
+def test_webdav_answer_slower_than_the_deadline_is_refused(monkeypatch):
+    source = sources.WebDavSource("cloud", "https://cloud.example.org/dav/", TOKEN, PASSWORD)
+    monkeypatch.setattr(source, "_request", lambda *_args, **_kwargs: Listing(multistatus(["/dav/"])))
+    monkeypatch.setattr(sources, "READ_SECONDS", -1)
+    with pytest.raises(TimeoutError):
+        source._listing("")
+
+
+def test_webdav_download_below_the_minimum_progress_is_aborted(monkeypatch):
+    source = sources.WebDavSource("cloud", "https://cloud.example.org/dav/", TOKEN, PASSWORD)
+    monkeypatch.setattr(source, "_request", lambda *_args, **_kwargs: Listing(b"slow"))
+    body = source.stream("a.png", None)
+    monkeypatch.setattr(sources, "PROGRESS_SECONDS", -1)
+    with pytest.raises(TimeoutError):
+        list(body.chunks)
 
 
 def test_webdav_listing_drops_hrefs_that_leave_the_share(monkeypatch):

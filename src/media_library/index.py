@@ -1,3 +1,4 @@
+import http.client
 import json
 import sqlite3
 import sys
@@ -38,22 +39,38 @@ def build(db: Path, sources: Iterable[Source]) -> int:
 
     Returns:
         The number of indexed collections; a collection.json that cannot be read, is no JSON object, is not UTF-8
-        or fails the schema is skipped with a line on stderr.
+        or fails the schema is skipped with a line on stderr. A source whose listing fails keeps its previous rows,
+        and rows of sources no longer configured are dropped.
     """
     connection = connect(db)
-    with connection:
-        connection.execute("DELETE FROM collections")
-        connection.execute("DELETE FROM search")
-        for source in sources:
-            for path, data in source.collections():
+    names = []
+    for source in sources:
+        names.append(source.name)
+        try:
+            found = list(source.collections())
+        except (OSError, ValueError, http.client.HTTPException) as error:
+            print(f"kept the previous rows of {source.name}: {error}", file=sys.stderr)
+            continue
+        with connection:
+            _drop(connection, source.name)
+            for path, data in found:
                 problems = _problems(path, data)
                 if problems:
                     print(f"skipped {source.name}:/{path!r}: {'; '.join(problems)}", file=sys.stderr)
                     continue
                 _insert(connection, source.name, path, data)
+    with connection:
+        for (stale,) in connection.execute("SELECT DISTINCT source FROM collections").fetchall():
+            if stale not in names:
+                _drop(connection, stale)
     count = connection.execute("SELECT count(*) FROM collections").fetchone()[0]
     connection.close()
     return count
+
+
+def _drop(connection: sqlite3.Connection, source: str) -> None:
+    connection.execute("DELETE FROM search WHERE rowid IN (SELECT id FROM collections WHERE source = ?)", (source,))
+    connection.execute("DELETE FROM collections WHERE source = ?", (source,))
 
 
 def _problems(path: str, data: dict | None) -> list[str]:

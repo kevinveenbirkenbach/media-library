@@ -68,6 +68,21 @@ def test_rebuild_replaces_rows(library):
     assert index.build(db, sources.load(config)) == 2
 
 
+class Unreachable:
+    name = "local"
+
+    def collections(self):
+        raise OSError("share unreachable")
+
+
+def test_a_failing_source_keeps_its_rows_and_a_removed_source_loses_them(library, tmp_path):
+    _, _, db = library
+    other = sources.LocalSource("other", tmp_path / "lib")
+    assert index.build(db, [Unreachable(), other]) == 4
+    assert index.build(db, [other]) == 2
+    assert index.build(db, []) == 0
+
+
 def test_cli_index_and_search(library, capsys):
     _, config, db = library
     assert cli.main(["index", "--config", str(config), "--db", str(db)]) == 0

@@ -303,9 +303,12 @@ def test_from_env_requires_the_proxy_secret(setup, monkeypatch):
 
 
 def test_page_is_served_and_cannot_be_framed(setup):
-    response = client(setup, oauth2=True).get("/", headers=as_group("viewer"))
+    web = client(setup, oauth2=True)
+    response = web.get("/", headers=as_group("viewer"))
     assert (response.status_code, response.headers["content-type"]) == (200, "text/html; charset=utf-8")
     assert response.headers["content-security-policy"] == "frame-ancestors 'none'"
+    assert web.get("/static/index.html", headers=as_group("viewer")).status_code == 404
+    assert web.get("/static/app.js", headers=as_group("viewer")).status_code == 200
 
 
 def test_a_slow_source_during_an_edit_never_blocks_other_requests(setup, monkeypatch):

@@ -40,14 +40,6 @@ def rights_valid(rights: str) -> bool:
     return rights in spdx_ids() or re.fullmatch(r"LicenseRef-[A-Za-z0-9.-]+", rights) is not None
 
 
-def sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
 def digest(root: Path, path: str) -> tuple[str, int]:
     """Returns:
         The SHA-256 hex digest and the size of the regular file path below root, read through open_beneath.

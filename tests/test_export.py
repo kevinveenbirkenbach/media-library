@@ -1,4 +1,5 @@
 import json
+import shutil
 
 import pytest
 
@@ -80,6 +81,27 @@ def test_export_never_reads_through_a_link_leaving_the_movie(movie, tmp_path):
     (tmp_path / "outside-secret").write_bytes(b"secret")
     (movie / "films/teaser-v8/work/poses/dl/list-1/02.png").symlink_to(tmp_path / "outside-secret")
     with pytest.raises(ValueError, match="resolve outside"):
+        run(movie, tmp_path)
+    assert not any(path.read_bytes() == b"secret" for path in (tmp_path / "lib").rglob("*") if path.is_file())
+
+
+def test_export_never_reads_an_input_swapped_for_a_link_after_the_check(movie, tmp_path, monkeypatch):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    for name in ("00.png", "01.png"):
+        (outside / name).write_bytes(b"secret")
+    listed = export._inputs
+
+    def swap(root, entry):
+        found = listed(root, entry)
+        if "poses" in entry["path"]:
+            folder = movie / "films/teaser-v8/work/poses/dl/list-1"
+            shutil.rmtree(folder)
+            folder.symlink_to(outside)
+        return found
+
+    monkeypatch.setattr(export, "_inputs", swap)
+    with pytest.raises(OSError):
         run(movie, tmp_path)
     assert not any(path.read_bytes() == b"secret" for path in (tmp_path / "lib").rglob("*") if path.is_file())
 

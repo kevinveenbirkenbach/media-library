@@ -6,7 +6,7 @@ import tomllib
 from pathlib import Path, PurePosixPath
 
 from media_library import collection
-from media_library.paths import WRITE, open_beneath, safe
+from media_library.paths import READ, WRITE, open_beneath, safe
 
 SOURCE_ID = re.compile(r"^\| ([A-Z][0-9]{2,}) \|", re.MULTILINE)
 MAPPING_KEYS = frozenset({"path", "from", "ids"})
@@ -16,30 +16,35 @@ def source_ids(sources_md: Path) -> set[str]:
     return set(SOURCE_ID.findall(sources_md.read_text()))
 
 
-def _files(base: Path, entry: str) -> list[tuple[Path, str]]:
-    """Returns:
-        (resolved file, name below the entry) per input file; a file that resolves outside base raises ValueError.
+def _files(root: Path, entry: str) -> list[tuple[str, str]]:
+    """Args:
+        root: the resolved movie root.
+        entry: a mapping `from` item, a file or folder below root.
+
+    Returns:
+        (resolved path relative to root, name below the entry) per input file; a file that resolves outside root
+        raises ValueError.
     """
-    path = base / safe(entry)
+    path = root / safe(entry)
     if path.is_dir():
         pairs = [(file, file.relative_to(path).as_posix()) for file in sorted(path.rglob("*")) if file.is_file()]
     elif path.is_file():
         pairs = [(path, path.name)]
     else:
-        raise FileNotFoundError(f"{entry}: not in {base} (run dvc pull first)")
-    root = base.resolve()
+        raise FileNotFoundError(f"{entry}: not in {root} (run dvc pull first)")
     resolved = [(file.resolve(), name) for file, name in pairs]
     outside = sorted(str(file) for file, _ in resolved if not file.is_relative_to(root))
     if outside:
-        raise ValueError(f"{entry}: inputs resolve outside {base}: {outside}")
-    return resolved
+        raise ValueError(f"{entry}: inputs resolve outside {root}: {outside}")
+    return [(file.relative_to(root).as_posix(), name) for file, name in resolved]
 
 
-def _copy(source: Path, library: Path, relative: str) -> bool:
+def _copy(root: Path, source: str, library: Path, relative: str) -> bool:
     with contextlib.suppress(FileNotFoundError):
-        if collection.digest(library, relative) == (collection.sha256(source), source.stat().st_size):
+        if collection.digest(library, relative) == collection.digest(root, source):
             return False
-    with source.open("rb") as reader, os.fdopen(open_beneath(library, relative, WRITE), "wb") as writer:
+    with os.fdopen(open_beneath(root, source, READ), "rb") as reader, \
+            os.fdopen(open_beneath(library, relative, WRITE), "wb") as writer:
         shutil.copyfileobj(reader, writer)
     return True
 
@@ -58,11 +63,12 @@ def export(movie: Path, mapping: Path, sources_md: Path, library: Path) -> list[
     """
     known = source_ids(sources_md)
     library.mkdir(parents=True, exist_ok=True)
+    root = movie.resolve()
     copied: list[str] = []
     for entry in tomllib.loads(mapping.read_text())["collection"]:
         rel = _library_path(entry, known, sources_md.name)
-        for source, name in _inputs(movie, entry):
-            if _copy(source, library, f"{rel}/{name}"):
+        for source, name in _inputs(root, entry):
+            if _copy(root, source, library, f"{rel}/{name}"):
                 copied.append(f"{rel}/{name}")
         collection.seal_beneath(library, rel.as_posix(), _meta(entry))
     return copied
@@ -78,8 +84,8 @@ def _library_path(entry: dict, known: set[str], sources_name: str) -> PurePosixP
     return rel
 
 
-def _inputs(movie: Path, entry: dict) -> list[tuple[Path, str]]:
-    files = [pair for item in entry["from"] for pair in _files(movie, item)]
+def _inputs(root: Path, entry: dict) -> list[tuple[str, str]]:
+    files = [pair for item in entry["from"] for pair in _files(root, item)]
     names = [name for _, name in files]
     clashes = sorted({name for name in names if names.count(name) > 1})
     if clashes:
