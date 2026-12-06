@@ -1,7 +1,10 @@
+import gc
 import json
 import os
 import sqlite3
+import threading
 import time
+import weakref
 
 import pytest
 
@@ -34,6 +37,11 @@ def library(tmp_path):
 
 def paths(rows):
     return [row["path"] for row in rows]
+
+
+def stored(connection):
+    first = index.search(connection, index.Filters())[0]
+    return first, {key: value for key, value in first.items() if key not in ("store", "path", "kind", "layout_subject")}
 
 
 @pytest.mark.parametrize("query, expected", [
@@ -259,8 +267,7 @@ def test_a_query_above_the_length_budget_is_refused_before_it_is_split(library, 
 def test_writes_truncate_the_log_once_no_reader_holds_it(library):
     connection, _, db = library
     wal = db.with_name(db.name + "-wal")
-    first = index.search(connection, index.Filters())[0]
-    document = {key: value for key, value in first.items() if key not in ("store", "path", "kind", "layout_subject")}
+    first, document = stored(connection)
     reader = index.connect(db, 60)
     cursor = reader.execute("SELECT id FROM collections")
     cursor.fetchone()
@@ -273,6 +280,55 @@ def test_writes_truncate_the_log_once_no_reader_holds_it(library):
     reader.close()
     index.upsert(connection, "local", first["path"], document)
     assert wal.stat().st_size == 0
+
+
+def test_a_write_past_the_log_limit_waits_for_the_readers_and_truncates(library, monkeypatch):
+    connection, _, db = library
+    wal = db.with_name(db.name + "-wal")
+    first, document = stored(connection)
+    index.upsert(connection, "local", first["path"], {**document, "description": "x" * 4096})
+    monkeypatch.setattr(index, "WAL_BYTES", 0)
+    reader = index.connect(db, 60)
+    cursor = reader.execute("SELECT id FROM collections")
+    cursor.fetchone()
+
+    def finish():
+        cursor.close()
+        reader.close()
+
+    threading.Timer(0.5, finish).start()
+    index.upsert(connection, "local", first["path"], {**document, "description": "y" * 4096})
+    assert wal.stat().st_size == 0
+
+
+def test_a_build_drops_each_document_before_it_reads_the_next():
+    made, dropped = [], []
+
+    class Document(dict):
+        def __init__(self):
+            super().__init__()
+            made.append(weakref.ref(self))
+
+    class Source:
+        name, origin = "fake", "fake:"
+
+        def collections(self, _deadline):
+            yield "one", Document()
+            gc.collect()
+            dropped.append(made[0]() is None)
+            yield "two", Document()
+
+    list(index._checked(Source()))
+    assert dropped == [True]
+
+
+def test_a_document_with_more_brackets_than_a_collection_can_hold_is_never_parsed(monkeypatch):
+    monkeypatch.setattr(sources, "JSON_STRUCTURES", 10)
+    parsed = []
+    monkeypatch.setattr(sources.json, "loads", lambda raw: parsed.append(raw) or {})
+    assert sources.parse(b'{"items": [' + b"[]," * 10 + b"[]]}") is None
+    assert parsed == []
+    assert sources.parse(b'{"items": [[], []]}') == {}
 
 
 def test_repeated_and_punctuation_only_terms_cost_nothing(library):
@@ -306,8 +362,7 @@ def test_search_and_facets_stay_within_their_budgets(library, monkeypatch):
 
 def test_the_search_budget_counts_utf8_bytes(library, monkeypatch):
     connection, _, db = library
-    first = index.search(connection, index.Filters())[0]
-    document = {key: value for key, value in first.items() if key not in ("store", "path", "kind", "layout_subject")}
+    first, document = stored(connection)
     index.upsert(connection, "local", first["path"], {**document, "description": "\U0001F600" * 1000})
     texts = [row["data"] for row in connection.execute("SELECT data FROM collections")]
     monkeypatch.setattr(index, "SEARCH_BYTES", sum(len(text) for text in texts) + 10)

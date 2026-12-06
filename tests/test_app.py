@@ -1,3 +1,4 @@
+import contextlib
 import itertools
 import json
 import threading
@@ -16,6 +17,7 @@ GROUPS = {"viewer": "/roles/web-app-cst-media-library/viewer",
 PATH = "images/beavers/2026-12-03_lake-dawn"
 HEADER = "X-Forwarded-Groups"
 PROXY = ("X-Infinito-Sso-Proxy", "proxy-secret-of-the-test-0123456789")
+USER = "X-Forwarded-User"
 
 
 @pytest.fixture
@@ -33,14 +35,17 @@ def setup(tmp_path):
 
 def client(setup, oauth2):
     config, db, _ = setup
-    app = app_module.create_app(config, db, HEADER if oauth2 else None, GROUPS if oauth2 else {},
-                                PROXY if oauth2 else None)
+    app = app_module.create_app(config, db, app_module.OAuth2(HEADER, GROUPS, PROXY, USER) if oauth2 else None)
     app.state.indexing.join()
     return TestClient(app, base_url="http://localhost")
 
 
+def as_user(role, user):
+    return {"X-Forwarded-Groups": f"other,{GROUPS[role].lstrip('/')}", PROXY[0]: PROXY[1], USER: user}
+
+
 def as_group(role):
-    return {"X-Forwarded-Groups": f"other,{GROUPS[role].lstrip('/')}", PROXY[0]: PROXY[1]}
+    return as_user(role, "alice")
 
 
 @pytest.mark.parametrize("header, role", [
@@ -205,7 +210,7 @@ def test_a_query_above_the_word_budget_gets_422(setup):
 def test_start_rebuilds_an_index_that_exists(setup):
     config, db, _ = setup
     index.connect(db).close()
-    app = app_module.create_app(config, db, None, {}, None)
+    app = app_module.create_app(config, db, None)
     app.state.indexing.join()
     assert [row["path"] for row in TestClient(app, base_url="http://localhost").get("/api/search").json()] == [PATH]
 
@@ -216,7 +221,7 @@ def test_start_drops_rows_of_a_source_moved_elsewhere_before_it_serves(setup, mo
     (config.parent / "empty").mkdir()
     config.write_text('[[sources]]\nname = "local"\ntype = "local"\npath = "empty"\n')
     monkeypatch.setattr(index, "build", lambda *_args: 0)
-    web = TestClient(app_module.create_app(config, db, None, {}, None), base_url="http://localhost")
+    web = TestClient(app_module.create_app(config, db, None), base_url="http://localhost")
     assert web.get("/api/search").json() == []
     response = web.get("/api/file/local", params={"collection_path": PATH, "item": "a.png"})
     assert response.status_code == 404
@@ -226,8 +231,8 @@ def paced(chunks, closed):
     return app_module._Paced(sources.Body(chunks, 200, {}, lambda: closed.append(True)), "image/png", {})
 
 
-def test_a_client_that_stops_reading_loses_its_stream(monkeypatch):
-    monkeypatch.setattr(sources, "PROGRESS_SECONDS", 0.1)
+def test_a_client_that_stops_reading_loses_its_stream_after_one_send_deadline(monkeypatch):
+    monkeypatch.setattr(sources, "SEND_SECONDS", 0.1)
     sent, closed = [], []
 
     async def send(message):
@@ -287,13 +292,89 @@ def test_a_finished_stream_closes_its_body():
 def test_searches_beyond_the_slots_get_503(setup):
     web = client(setup, oauth2=True)
     slots = web.app.state.searches
-    held = [slots.acquire(blocking=False) for _ in range(app_module.SEARCH_SLOTS)]
+    users = [f"user-{number}" for number in range(app_module.SEARCH_SLOTS)]
+    assert all(slots.take(user) for user in users)
     try:
         assert web.get("/api/search", headers=as_group("viewer")).status_code == 503
     finally:
-        for _ in held:
-            slots.release()
+        for user in users:
+            slots.give(user)
     assert web.get("/api/search", headers=as_group("viewer")).status_code == 200
+
+
+def test_one_user_takes_only_its_share_of_the_search_slots(setup):
+    web = client(setup, oauth2=True)
+    assert web.app.state.searches.take("alice")
+    try:
+        assert web.get("/api/search", headers=as_user("viewer", "alice")).status_code == 503
+        assert web.get("/api/search", headers=as_user("viewer", "bob")).status_code == 200
+    finally:
+        web.app.state.searches.give("alice")
+
+
+def test_a_search_keeps_its_slot_until_its_answer_is_sent(setup, monkeypatch):
+    web = client(setup, oauth2=True)
+    held = []
+    stream_response = app_module._Paced.stream_response
+
+    async def watched(self, send):
+        async def counting(message):
+            held.append(web.app.state.searches.held.total())
+            await send(message)
+        await stream_response(self, counting)
+
+    monkeypatch.setattr(app_module._Paced, "stream_response", watched)
+    assert web.get("/api/search", headers=as_group("viewer")).status_code == 200
+    assert held and set(held) == {1}
+    assert web.app.state.searches.held.total() == 0
+
+
+@contextlib.contextmanager
+def alice_streaming(web):
+    streams = web.app.state.streams
+    assert all(streams.take("alice") for _ in range(app_module.STREAM_SHARE))
+    try:
+        yield streams
+    finally:
+        for _ in range(app_module.STREAM_SHARE):
+            streams.give("alice")
+    assert streams.held.total() == 0
+
+
+def test_one_user_takes_only_its_share_of_the_file_streams(setup, monkeypatch):
+    monkeypatch.setattr(app_module, "WAIT_SECONDS", 0.2)
+    web = client(setup, oauth2=True)
+    params = {"collection_path": PATH, "item": "a.png"}
+    with alice_streaming(web):
+        assert web.get("/api/file/local", params=params, headers=as_user("viewer", "alice")).status_code == 503
+        assert web.get("/api/file/local", params=params, headers=as_user("viewer", "bob")).status_code == 200
+
+
+def test_a_stream_beyond_the_share_waits_for_a_free_slot(setup):
+    web = client(setup, oauth2=True)
+    params = {"collection_path": PATH, "item": "a.png"}
+    streams = web.app.state.streams
+    assert all(streams.take("alice") for _ in range(app_module.STREAM_SHARE))
+    threading.Timer(0.3, streams.give, ["alice"]).start()
+    assert web.get("/api/file/local", params=params, headers=as_user("viewer", "alice")).status_code == 200
+    assert streams.held["alice"] == app_module.STREAM_SHARE - 1
+
+
+def test_streams_beyond_the_waiting_cap_get_503_at_once(setup, monkeypatch):
+    web = client(setup, oauth2=True)
+    params = {"collection_path": PATH, "item": "a.png"}
+    monkeypatch.setattr(web.app.state.streams, "waiting_limit", 0)
+    with alice_streaming(web):
+        started = time.monotonic()
+        assert web.get("/api/file/local", params=params, headers=as_user("viewer", "alice")).status_code == 503
+        assert time.monotonic() - started < app_module.WAIT_SECONDS
+
+
+def test_requests_above_the_in_flight_cap_get_503(setup, monkeypatch):
+    monkeypatch.setattr(app_module, "REQUESTS", 1)
+    with editing_slowly(setup, monkeypatch) as web:
+        assert web.get("/api/me", headers=as_group("viewer")).status_code == 503
+    assert web.get("/api/me", headers=as_group("viewer")).status_code == 200
 
 
 def test_an_edit_while_another_runs_gets_429_without_being_read(setup):
@@ -369,7 +450,7 @@ def test_search_limit_never_lifts_the_cap():
 
 def test_without_oauth2_a_foreign_host_name_is_refused(setup):
     config, db, _ = setup
-    web = TestClient(app_module.create_app(config, db, None, {}, None), base_url="http://rebound.example.org")
+    web = TestClient(app_module.create_app(config, db, None), base_url="http://rebound.example.org")
     assert web.get("/api/me").status_code == 400
 
 
@@ -402,14 +483,21 @@ def test_serve_refuses_public_bind(monkeypatch):
 def test_oauth2_without_groups_fails_loud(setup):
     config, db, _ = setup
     with pytest.raises(ValueError, match="group path"):
-        app_module.create_app(config, db, HEADER, {"viewer": GROUPS["viewer"]}, PROXY)
+        app_module.create_app(config, db, app_module.OAuth2(HEADER, {"viewer": GROUPS["viewer"]}, PROXY, USER))
 
 
 @pytest.mark.parametrize("proxy", [None, ("", PROXY[1]), (PROXY[0], "")])
 def test_oauth2_without_the_proxy_secret_fails_loud(setup, proxy):
     config, db, _ = setup
     with pytest.raises(ValueError, match="proxy"):
-        app_module.create_app(config, db, HEADER, GROUPS, proxy)
+        app_module.create_app(config, db, app_module.OAuth2(HEADER, GROUPS, proxy, USER))
+
+
+@pytest.mark.parametrize("user_header", [None, "", " "])
+def test_oauth2_without_the_user_header_fails_loud(setup, user_header):
+    config, db, _ = setup
+    with pytest.raises(ValueError, match="user header"):
+        app_module.create_app(config, db, app_module.OAuth2(HEADER, GROUPS, PROXY, user_header))
 
 
 def test_groups_from_another_header_are_ignored(setup):
@@ -482,7 +570,8 @@ def test_page_is_served_and_cannot_be_framed(setup):
     assert web.get("/static/app.js", headers=as_group("viewer")).status_code == 200
 
 
-def test_a_slow_source_during_an_edit_never_blocks_other_requests(setup, monkeypatch):
+@contextlib.contextmanager
+def editing_slowly(setup, monkeypatch):
     entered, release = threading.Event(), threading.Event()
     original = sources.LocalSource.read
 
@@ -499,9 +588,14 @@ def test_a_slow_source_during_an_edit_never_blocks_other_requests(setup, monkeyp
         editing.start()
         try:
             assert entered.wait(10)
-            started = time.monotonic()
-            assert web.get("/api/me", headers=as_group("viewer")).status_code == 200
-            assert time.monotonic() - started < 5
+            yield web
         finally:
             release.set()
             editing.join()
+
+
+def test_a_slow_source_during_an_edit_never_blocks_other_requests(setup, monkeypatch):
+    with editing_slowly(setup, monkeypatch) as web:
+        started = time.monotonic()
+        assert web.get("/api/me", headers=as_group("viewer")).status_code == 200
+        assert time.monotonic() - started < 5

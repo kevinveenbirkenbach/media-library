@@ -274,6 +274,21 @@ def test_webdav_listing_drops_hrefs_that_leave_the_share(monkeypatch):
         list(source._listing(""))
 
 
+def test_webdav_listing_reads_only_the_direct_responses_and_their_resource_type(monkeypatch):
+    nested = ('<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/x/</d:href><d:other><d:collection/>'
+              "<d:response><d:href>/dav/inner/</d:href></d:response></d:other></d:response></d:multistatus>")
+    source = sources.WebDavSource("cloud", "https://cloud.example.org/dav/", TOKEN, PASSWORD)
+    monkeypatch.setattr(source, "_request", lambda *_args, **_kwargs: Listing(nested.encode()))
+    assert source._listing("") == {("x", False)}
+
+
+def test_webdav_listing_that_is_no_multistatus_is_a_failed_listing(monkeypatch):
+    source = sources.WebDavSource("cloud", "https://cloud.example.org/dav/", TOKEN, PASSWORD)
+    monkeypatch.setattr(source, "_request", lambda *_args, **_kwargs: Listing(b'<d:prop xmlns:d="DAV:"/>'))
+    with pytest.raises(ValueError, match="no DAV:multistatus"):
+        source._listing("")
+
+
 def test_webdav_listing_with_an_overlong_href_is_a_failed_listing(monkeypatch):
     source = sources.WebDavSource("cloud", "https://cloud.example.org/dav/", TOKEN, PASSWORD)
     monkeypatch.setattr(source, "_request", lambda *_args, **_kwargs: Listing(multistatus(["/dav/", "/dav/a/"])))

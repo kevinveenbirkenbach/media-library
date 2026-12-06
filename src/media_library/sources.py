@@ -29,6 +29,8 @@ READ_SECONDS = 120
 PROGRESS_BYTES = 64 << 10
 PROGRESS_SECONDS = 60
 STREAM_RATE = 64 << 10
+SEND_SECONDS = CHUNK // STREAM_RATE
+JSON_STRUCTURES = 200_000
 FOLDER_LIMIT = 10_000
 PATH_LIMIT = 4096
 HREF_CHARS = 3 * PATH_LIMIT
@@ -124,7 +126,12 @@ class Source(Protocol):
     def write_text(self, path: str, text: str) -> None: ...
 
 
-def _parse(raw: bytes) -> dict | None:
+def parse(raw: bytes) -> dict | None:
+    """Returns:
+        The JSON object in raw; None when raw is no JSON object or holds more than JSON_STRUCTURES brackets.
+    """
+    if raw.count(b"[") + raw.count(b"{") > JSON_STRUCTURES:
+        return None
     try:
         data = json.loads(raw)
     except (ValueError, RecursionError):
@@ -230,6 +237,22 @@ def _chunks(handle, remaining: int | None) -> Iterator[bytes]:
             yield block
 
 
+def hold(chunks: Iterator[bytes], status: int, headers: dict[str, str], release: Callable[[], None]) -> Body:
+    """Args:
+        chunks: a generator of the bytes to send.
+        status, headers: as in Body.
+        release: runs once, at the first close or when chunks is collected.
+    """
+    gate = threading.Lock()
+
+    def close() -> None:
+        if gate.acquire(blocking=False):
+            release()
+
+    weakref.finalize(chunks, close)
+    return Body(chunks, status, headers, close)
+
+
 def _slotted(slots: threading.BoundedSemaphore, name: str,
              start: Callable[[], tuple[Iterator[bytes], int, dict[str, str], Callable[[], None]]]) -> Body:
     if not slots.acquire(blocking=False):
@@ -239,17 +262,14 @@ def _slotted(slots: threading.BoundedSemaphore, name: str,
     except BaseException:
         slots.release()
         raise
-    gate = threading.Lock()
 
-    def close() -> None:
-        if gate.acquire(blocking=False):
-            try:
-                closing()
-            finally:
-                slots.release()
+    def release() -> None:
+        try:
+            closing()
+        finally:
+            slots.release()
 
-    weakref.finalize(chunks, close)
-    return Body(chunks, status, headers, close)
+    return hold(chunks, status, headers, release)
 
 
 def _paced(response) -> Iterator[bytes]:
@@ -284,10 +304,10 @@ class LocalSource:
             if self._scan(folder, crawl, deadline):
                 relative = f"{folder}/{COLLECTION}" if folder else COLLECTION
                 try:
-                    data = _parse(read_beneath(self.root, relative, METADATA_LIMIT))
+                    raw = read_beneath(self.root, relative, METADATA_LIMIT)
                 except (OSError, ValueError):
-                    data = None
-                yield folder, data
+                    raw = b""
+                yield folder, parse(raw)
 
     def _scan(self, folder: str, crawl: _Crawl, deadline: float) -> bool:
         """Returns:
@@ -371,10 +391,12 @@ class WebDavSource:
             tree = defusedxml.ElementTree.fromstring(body)
         except defusedxml.ElementTree.ParseError as error:
             raise ValueError(f"source {self.name!r}: listing of {folder!r} is no XML: {error}") from error
+        if tree.tag != f"{DAV}multistatus":
+            raise ValueError(f"source {self.name!r}: listing of {folder!r} is no DAV:multistatus")
         base = urllib.parse.urlparse(self.url).path.rstrip("/") + "/"
         parent = PurePosixPath(folder).as_posix()
         children = set()
-        for entry in tree.iter(f"{DAV}response"):
+        for entry in tree.findall(f"{DAV}response"):
             raw = entry.findtext(f"{DAV}href") or ""
             if len(raw) > HREF_CHARS:
                 raise ValueError(f"source {self.name!r}: {folder!r} lists an href above {HREF_CHARS} characters")
@@ -386,7 +408,8 @@ class WebDavSource:
             except ValueError:
                 continue
             if PurePosixPath(path).parent.as_posix() == parent:
-                children.add((path, entry.find(f".//{DAV}collection") is not None))
+                kind = entry.find(f"{DAV}propstat/{DAV}prop/{DAV}resourcetype/{DAV}collection")
+                children.add((path, kind is not None))
         return children
 
     def collections(self, deadline: float) -> Iterator[tuple[str, dict | None]]:
@@ -399,10 +422,10 @@ class WebDavSource:
                     parent = PurePosixPath(path).parent.as_posix()
                     _in_time(self.name, deadline)
                     try:
-                        data = _parse(self.read(path))
+                        raw = self.read(path)
                     except (OSError, ValueError, http.client.HTTPException):
-                        data = None
-                    yield ("" if parent == "." else parent), data
+                        raw = b""
+                    yield ("" if parent == "." else parent), parse(raw)
 
     def read(self, path: str) -> bytes:
         with self._request("GET", safe(path)) as response:

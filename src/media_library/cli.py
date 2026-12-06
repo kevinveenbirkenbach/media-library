@@ -7,8 +7,6 @@ from pathlib import Path
 
 from media_library import collection, export, index, sources
 
-CONNECTIONS = 100
-
 
 def serve_allowed(host: str, environ: dict) -> bool:
     if environ.get("ML_OAUTH2") == "true" or environ.get("ML_PUBLISHED_ON_LOOPBACK") == "true":
@@ -65,8 +63,7 @@ def _serve(args: argparse.Namespace) -> int:
         return 1
     import uvicorn
 
-    uvicorn.run("media_library.app:from_env", factory=True, host=args.host, port=args.port, proxy_headers=False,
-                limit_concurrency=CONNECTIONS)
+    uvicorn.run("media_library.app:from_env", factory=True, host=args.host, port=args.port, proxy_headers=False)
     return 0
 
 

@@ -1,5 +1,6 @@
 import http.client
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -21,6 +22,7 @@ FACET_LIMIT = 1000
 QUERY_TOKENS = 16
 QUERY_CHARS = 1024
 WAL_LIMIT = "PRAGMA journal_size_limit=16777216"
+WAL_BYTES = int(WAL_LIMIT.rsplit("=", 1)[1])
 LOG_LIMIT = 100
 PROGRESS_OPCODES = 10_000
 WRITE_SECONDS = 30
@@ -62,10 +64,18 @@ def exclusive() -> Iterator[None]:
         _BUILDING.release()
 
 
+def _wal_size(path: str) -> int:
+    try:
+        return os.stat(f"{path}-wal").st_size
+    except FileNotFoundError:
+        return 0
+
+
 def _checkpoint(connection: sqlite3.Connection) -> None:
     path = connection.execute("PRAGMA database_list").fetchone()[2]
     # TRUNCATE waits for every reader through the busy handler; with timeout 0 it checkpoints what it can, like PASSIVE.
-    checkpoint = sqlite3.connect(path, timeout=0)
+    # Readers that overlap every commit would then keep the log from ever resetting, so past WAL_BYTES it waits.
+    checkpoint = sqlite3.connect(path, timeout=WRITE_SECONDS if _wal_size(path) > WAL_BYTES else 0)
     try:
         checkpoint.execute(WAL_LIMIT)
         checkpoint.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
@@ -84,7 +94,7 @@ def connect(db: Path, seconds: float | None = None) -> sqlite3.Connection:
     """Args:
         db: SQLite file in WAL mode, so readers never block a writer's commit; created with the schema when
             missing. A write waits up to WRITE_SECONDS for another writer. Every write ends with a truncating
-            checkpoint; a log a reader kept from truncating is cut to WAL_LIMIT at the next checkpoint that resets it.
+            checkpoint; once the log is above WAL_BYTES that checkpoint waits up to WRITE_SECONDS for the readers.
         seconds: every statement on the connection is interrupted (sqlite3.OperationalError) once this many seconds
             have passed since it was opened; None sets no deadline.
     """
@@ -159,13 +169,14 @@ def _checked(source: Source) -> Iterator[tuple[str, str]]:
     for path, data in source.collections(deadline):
         _in_time(source, deadline)
         problems = _problems(path, data)
+        text = None if problems else json.dumps(data, ensure_ascii=False)
+        del data
         if problems:
             skipped += 1
             if skipped <= LOG_LIMIT:
                 print(f"skipped {source.name}:/{path[:PROBLEM_CHARS]!r}: {'; '.join(problems)}", file=sys.stderr)
             continue
-        text = json.dumps(data, ensure_ascii=False)
-        total += sys.getsizeof(path) + sys.getsizeof(text)
+        total +=sys.getsizeof(path) + sys.getsizeof(text)
         if total > SOURCE_BYTES:
             raise ValueError(f"source {source.name!r} holds more than {SOURCE_BYTES} bytes of metadata")
         yield path, text

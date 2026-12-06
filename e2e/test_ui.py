@@ -19,6 +19,7 @@ from media_library import collection
 HEADER = "X-Forwarded-Groups"
 GROUPS = {"viewer": "/roles/ml/viewer", "editor": "/roles/ml/editor", "administrator": "/roles/ml/administrator"}
 PROXY = ("X-Infinito-Sso-Proxy", "proxy-secret-of-the-e2e-test-0123456789")
+USER = "X-Forwarded-User"
 SHOTS = os.environ.get("ML_SHOTS")
 
 
@@ -83,7 +84,8 @@ def server(tmp_path):
                rights="CC0-1.0", tags=["jingle"])
     config = tmp_path / "sources.toml"
     config.write_text('[[sources]]\nname = "local"\ntype = "local"\npath = "lib"\n')
-    web = app_module.create_app(config, tmp_path / "index.sqlite", HEADER, GROUPS, PROXY)
+    web = app_module.create_app(config, tmp_path / "index.sqlite",
+                                app_module.OAuth2(HEADER, GROUPS, PROXY, USER))
     web.state.indexing.join()
     instance = uvicorn.Server(uvicorn.Config(web, host="127.0.0.1", port=0, log_level="error"))
     thread = threading.Thread(target=instance.run, daemon=True)
@@ -101,7 +103,7 @@ def server(tmp_path):
 
 def page_for(browser, base, role, scheme):
     context = browser.new_context(base_url=base, color_scheme=scheme, viewport={"width": 1280, "height": 800},
-                                  extra_http_headers={HEADER: GROUPS[role], PROXY[0]: PROXY[1]})
+                                  extra_http_headers={HEADER: GROUPS[role], PROXY[0]: PROXY[1], USER: "e2e"})
     return context.new_page()
 
 
@@ -120,6 +122,9 @@ def test_search_filter_preview_and_screens(server, browser):
         page.goto("/")
         cards = page.locator("#results .card")
         playwright.expect(cards).to_have_count(5)
+        playwright.expect(page.locator("#results .card img.thumb")).to_have_count(3)
+        page.wait_for_function("() => [...document.querySelectorAll('#results .card img.thumb')]"
+                               ".every(img => img.complete && img.naturalWidth > 0)")
         page.fill("#q", "lake")
         playwright.expect(cards).to_have_count(1)
         page.fill("#q", "")
