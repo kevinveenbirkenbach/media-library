@@ -226,6 +226,47 @@ def test_a_client_that_stops_reading_loses_its_stream(monkeypatch):
     assert time.monotonic() - started < 5
 
 
+def test_a_client_that_reads_steadily_but_below_the_rate_floor_loses_its_stream(monkeypatch):
+    monkeypatch.setattr(sources, "PROGRESS_SECONDS", 0.1)
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+        await anyio.sleep(0.05)
+
+    with pytest.raises(TimeoutError, match="slower than"):
+        anyio.run(app_module._Paced(iter([b"a"] * 100)).stream_response, send)
+    assert len(sent) < 10
+
+
+def test_searches_beyond_the_slots_get_503(setup):
+    web = client(setup, oauth2=True)
+    slots = web.app.state.searches
+    held = [slots.acquire(blocking=False) for _ in range(app_module.SEARCH_SLOTS)]
+    try:
+        assert web.get("/api/search", headers=as_group("viewer")).status_code == 503
+    finally:
+        for _ in held:
+            slots.release()
+    assert web.get("/api/search", headers=as_group("viewer")).status_code == 200
+
+
+def test_an_edit_while_another_runs_gets_429_without_being_read(setup):
+    web = client(setup, oauth2=True)
+    with web.app.state.edits:
+        response = web.put("/api/collection/local", params={"collection_path": PATH}, content=b"{not json",
+                           headers=as_group("editor") | {"Content-Type": "application/json"})
+    assert response.status_code == 429
+
+
+def test_an_edit_body_above_its_cap_is_refused_before_it_is_parsed(setup, monkeypatch):
+    monkeypatch.setattr(app_module, "EDIT_BYTES", 100)
+    response = client(setup, oauth2=True).put("/api/collection/local", params={"collection_path": PATH},
+                                              content=b'{"tags":[' + b"{}," * 100 + b"{}]}",
+                                              headers=as_group("editor") | {"Content-Type": "application/json"})
+    assert response.status_code == 413
+
+
 def test_edit_larger_than_the_read_cap_is_refused(setup, monkeypatch):
     web = client(setup, oauth2=True)
     _, _, folder = setup

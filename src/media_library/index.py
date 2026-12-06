@@ -20,6 +20,7 @@ FACET_LIMIT = 1000
 QUERY_TOKENS = 16
 LOG_LIMIT = 100
 PROGRESS_OPCODES = 10_000
+WRITE_SECONDS = 30
 TOKEN = re.compile(r"[^\W_]+")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS collections (
@@ -29,6 +30,8 @@ CREATE INDEX IF NOT EXISTS collections_order ON collections (date DESC, source, 
 CREATE TABLE IF NOT EXISTS tags (collection INTEGER NOT NULL, value TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS tags_value ON tags (value, collection);
 CREATE INDEX IF NOT EXISTS tags_collection ON tags (collection);
+CREATE TABLE IF NOT EXISTS items (collection INTEGER NOT NULL, path TEXT NOT NULL, media_type TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS items_lookup ON items (collection, path);
 CREATE TABLE IF NOT EXISTS origins (source TEXT PRIMARY KEY, origin TEXT NOT NULL);
 CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(title, creator, description, subject, tags, rights, files);
 """
@@ -48,12 +51,14 @@ def _layout(path: str) -> tuple[str | None, str | None]:
 
 def connect(db: Path, seconds: float | None = None) -> sqlite3.Connection:
     """Args:
-        db: SQLite file, created with the schema when missing.
+        db: SQLite file in WAL mode, so readers never block a writer's commit; created with the schema when
+            missing. A write waits up to WRITE_SECONDS for another writer.
         seconds: every statement on the connection is interrupted (sqlite3.OperationalError) once this many seconds
             have passed since it was opened; None sets no deadline.
     """
-    connection = sqlite3.connect(db, check_same_thread=False)
+    connection = sqlite3.connect(db, timeout=WRITE_SECONDS, check_same_thread=False)
     connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA journal_mode=WAL")
     connection.executescript(SCHEMA)
     if seconds is not None:
         deadline = time.monotonic() + seconds
@@ -70,8 +75,9 @@ def build(db: Path, sources: Iterable[Source], wait: bool = False) -> int:
     Returns:
         The number of indexed collections; a collection.json that cannot be read, is no JSON object, is not UTF-8
         or fails the schema is skipped with a line on stderr (the first LOG_LIMIT per source). A source whose
-        listing fails, takes longer than SOURCE_SECONDS or holds more than SOURCE_BYTES keeps its previous rows,
-        and rows of sources no longer configured, or configured at another origin, are dropped.
+        listing fails, takes longer than SOURCE_SECONDS, holds more than SOURCE_BYTES of paths and metadata in
+        memory or cannot be written keeps its previous rows, and rows of sources no longer configured, or
+        configured at another origin, are dropped.
     """
     if not _BUILDING.acquire(blocking=wait):
         raise BuildRunning("an index build is already running")
@@ -104,22 +110,20 @@ def reconcile(connection: sqlite3.Connection, sources: Iterable[Source]) -> None
 def _refresh(connection: sqlite3.Connection, source: Source) -> None:
     try:
         found = list(_checked(source))
-    except (OSError, ValueError, http.client.HTTPException) as error:
+        with connection:
+            _drop(connection, source.name)
+            connection.execute("INSERT INTO origins (source, origin) VALUES (?, ?)", (source.name, source.origin))
+            for path, text in found:
+                _insert(connection, source.name, path, json.loads(text))
+    except (OSError, ValueError, http.client.HTTPException, sqlite3.OperationalError) as error:
         print(f"kept the previous rows of {source.name}: {error}", file=sys.stderr)
-        return
-    with connection:
-        _drop(connection, source.name)
-        connection.execute("INSERT INTO origins (source, origin) VALUES (?, ?)", (source.name, source.origin))
-        for path, text in found:
-            _insert(connection, source.name, path, json.loads(text))
 
 
 def _checked(source: Source) -> Iterator[tuple[str, str]]:
     total, skipped = 0, 0
     deadline = time.monotonic() + SOURCE_SECONDS
-    for path, data in source.collections():
-        if time.monotonic() > deadline:
-            raise TimeoutError(f"listing source {source.name!r} took longer than {SOURCE_SECONDS} s")
+    for path, data in source.collections(deadline):
+        _in_time(source, deadline)
         problems = _problems(path, data)
         if problems:
             skipped += 1
@@ -127,17 +131,24 @@ def _checked(source: Source) -> Iterator[tuple[str, str]]:
                 print(f"skipped {source.name}:/{path[:PROBLEM_CHARS]!r}: {'; '.join(problems)}", file=sys.stderr)
             continue
         text = json.dumps(data, ensure_ascii=False)
-        total += len(text.encode())
+        total += sys.getsizeof(path) + sys.getsizeof(text)
         if total > SOURCE_BYTES:
             raise ValueError(f"source {source.name!r} holds more than {SOURCE_BYTES} bytes of metadata")
         yield path, text
+    _in_time(source, deadline)
     if skipped > LOG_LIMIT:
         print(f"skipped {skipped - LOG_LIMIT} more collections of {source.name}", file=sys.stderr)
+
+
+def _in_time(source: Source, deadline: float) -> None:
+    if time.monotonic() > deadline:
+        raise TimeoutError(f"listing source {source.name!r} took longer than {SOURCE_SECONDS} s")
 
 
 def _drop(connection: sqlite3.Connection, source: str) -> None:
     connection.execute("DELETE FROM search WHERE rowid IN (SELECT id FROM collections WHERE source = ?)", (source,))
     connection.execute("DELETE FROM tags WHERE collection IN (SELECT id FROM collections WHERE source = ?)", (source,))
+    connection.execute("DELETE FROM items WHERE collection IN (SELECT id FROM collections WHERE source = ?)", (source,))
     connection.execute("DELETE FROM collections WHERE source = ?", (source,))
     connection.execute("DELETE FROM origins WHERE source = ?", (source,))
 
@@ -170,6 +181,8 @@ def _insert(connection: sqlite3.Connection, source: str, path: str, data: dict) 
     )
     connection.executemany("INSERT INTO tags (collection, value) VALUES (?, ?)",
                            [(row, tag) for tag in dict.fromkeys(data.get("tags", []))])
+    connection.executemany("INSERT INTO items (collection, path, media_type) VALUES (?, ?, ?)",
+                           [(row, item["path"], item["media_type"]) for item in data.get("items", [])])
 
 
 def upsert(connection: sqlite3.Connection, source: str, path: str, data: dict) -> None:
@@ -178,13 +191,24 @@ def upsert(connection: sqlite3.Connection, source: str, path: str, data: dict) -
         if old:
             connection.execute("DELETE FROM search WHERE rowid = ?", (old["id"],))
             connection.execute("DELETE FROM tags WHERE collection = ?", (old["id"],))
+            connection.execute("DELETE FROM items WHERE collection = ?", (old["id"],))
             connection.execute("DELETE FROM collections WHERE id = ?", (old["id"],))
         _insert(connection, source, path, data)
 
 
-def get(connection: sqlite3.Connection, source: str, path: str) -> dict | None:
-    row = connection.execute("SELECT data FROM collections WHERE source = ? AND path = ?", (source, path)).fetchone()
-    return json.loads(row["data"]) if row else None
+def indexed(connection: sqlite3.Connection, source: str, path: str) -> bool:
+    row = connection.execute("SELECT 1 FROM collections WHERE source = ? AND path = ?", (source, path)).fetchone()
+    return row is not None
+
+
+def media_type(connection: sqlite3.Connection, source: str, path: str, item: str) -> str | None:
+    """Returns:
+        The stored media type of item in the indexed collection at path, or None when no such item is listed.
+    """
+    row = connection.execute(
+        "SELECT i.media_type FROM items i JOIN collections c ON c.id = i.collection"
+        " WHERE c.source = ? AND c.path = ? AND i.path = ? LIMIT 1", (source, path, item)).fetchone()
+    return row[0] if row else None
 
 
 def facets(connection: sqlite3.Connection) -> dict[str, list[str]]:
@@ -252,10 +276,11 @@ def _ids(connection: sqlite3.Connection, filters: Filters) -> list[int]:
     return [row[0] for row in connection.execute(sql, args)]
 
 
-def _rows(connection: sqlite3.Connection, filters: Filters) -> Iterator[tuple[str, dict]]:
+def _rows(connection: sqlite3.Connection, filters: Filters) -> Iterator[tuple[bytes, dict]]:
     size = 0
     for number, row_id in enumerate(_ids(connection, filters)):
-        row = connection.execute("SELECT * FROM collections WHERE id = ?", (row_id,)).fetchone()
+        row = connection.execute("SELECT CAST(data AS BLOB) AS data, source, path, kind, subject FROM collections"
+                                 " WHERE id = ?", (row_id,)).fetchone()
         size += len(row["data"])
         if number and size > SEARCH_BYTES:
             return
@@ -271,17 +296,17 @@ def search(connection: sqlite3.Connection, filters: Filters) -> list[dict]:
     Returns:
         One dict per collection: the collection.json fields plus store (the configured source's name), path,
         kind and layout_subject (the folder layout's subject); rows stop before their stored data exceeds
-        SEARCH_BYTES, the first row always comes. Raises ValueError for a query above QUERY_TOKENS words.
+        SEARCH_BYTES of UTF-8, the first row always comes. Raises ValueError for a query above QUERY_TOKENS words.
     """
     return [{**json.loads(data), **extra} for data, extra in _rows(connection, filters)]
 
 
-def search_json(connection: sqlite3.Connection, filters: Filters) -> str:
+def search_json(connection: sqlite3.Connection, filters: Filters) -> bytes:
     """Returns:
-        The rows of search() as one JSON array, built from the stored text without parsing it.
+        The rows of search() as one UTF-8 JSON array, built from the stored bytes without parsing or decoding them.
     """
     rows = []
     for data, extra in _rows(connection, filters):
-        tail = json.dumps(extra, ensure_ascii=False)[1:]
-        rows.append(data[:-1] + (tail if data == "{}" else "," + tail))
-    return "[" + ",".join(rows) + "]"
+        tail = json.dumps(extra, ensure_ascii=False)[1:].encode()
+        rows.append(data[:-1] + (tail if data == b"{}" else b"," + tail))
+    return b"[" + b",".join(rows) + b"]"

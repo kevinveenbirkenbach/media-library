@@ -58,7 +58,7 @@ def dav(tmp_path):
 def test_webdav_source_indexes_reads_and_writes(dav, tmp_path):
     url, _, folder = dav
     source = sources.WebDavSource("cloud", url, TOKEN, PASSWORD)
-    [(path, data)] = list(source.collections())
+    [(path, data)] = list(source.collections(time.monotonic() + 60))
     assert path == "images/beavers/2026-12-03_lake dawn ü"
     assert data["title"] == "Lake dawn"
     assert source.read(f"{path}/a.png") == b"png"
@@ -84,13 +84,13 @@ def test_webdav_truncated_collection_read_skips_only_that_collection(dav, monkey
         raise http.client.IncompleteRead(b"")
 
     monkeypatch.setattr(source, "read", truncated)
-    assert list(source.collections()) == [("images/beavers/2026-12-03_lake dawn ü", None)]
+    assert list(source.collections(time.monotonic() + 60)) == [("images/beavers/2026-12-03_lake dawn ü", None)]
 
 
 def test_webdav_wrong_password_fails_loud(dav):
     url, _, _ = dav
     with pytest.raises(urllib.error.HTTPError, match="401"):
-        list(sources.WebDavSource("cloud", url, TOKEN, "wrong").collections())
+        list(sources.WebDavSource("cloud", url, TOKEN, "wrong").collections(time.monotonic() + 60))
 
 
 class Redirecting(BaseHTTPRequestHandler):
@@ -154,7 +154,7 @@ def test_webdav_crawl_lists_every_folder_once(monkeypatch):
 
     source = sources.WebDavSource("cloud", "https://cloud.example.org/dav/", TOKEN, PASSWORD)
     monkeypatch.setattr(source, "_request", answer)
-    assert list(source.collections()) == []
+    assert list(source.collections(time.monotonic() + 60)) == []
     assert sorted(calls) == ["", "a/", "a/b/"]
 
 
@@ -164,7 +164,21 @@ def test_webdav_crawl_stops_above_the_folder_limit(monkeypatch):
     monkeypatch.setattr(source, "_request", lambda _method, folder, **_kwargs: Listing(multistatus(listings[folder])))
     monkeypatch.setattr(sources, "FOLDER_LIMIT", 2)
     with pytest.raises(ValueError, match="more than 2 folders"):
-        list(source.collections())
+        list(source.collections(time.monotonic() + 60))
+
+
+def test_webdav_crawl_stops_at_its_deadline_between_listings(monkeypatch):
+    calls = []
+
+    def answer(_method, folder, **_kwargs):
+        calls.append(folder)
+        return Listing(multistatus(["/dav/a/"] if folder == "" else []))
+
+    source = sources.WebDavSource("cloud", "https://cloud.example.org/dav/", TOKEN, PASSWORD)
+    monkeypatch.setattr(source, "_request", answer)
+    with pytest.raises(TimeoutError):
+        list(source.collections(time.monotonic() - 1))
+    assert calls == []
 
 
 def test_webdav_answer_slower_than_the_deadline_is_refused(monkeypatch):

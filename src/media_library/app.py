@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -33,6 +34,9 @@ PAGE_HEADERS = {"Content-Security-Policy": "frame-ancestors 'none'"}
 OWN_SITES = (None, "same-origin", "none")
 LOOPBACK_HOSTS = ["localhost", "127.0.0.1"]
 QUERY_SECONDS = 10
+SEARCH_SLOTS = 2
+EDIT_SLOTS = 1
+EDIT_BYTES = 1 << 20
 
 
 @dataclass(frozen=True)
@@ -155,16 +159,26 @@ def _read_routes(app: FastAPI, document: Traversable, oauth2: bool, wiring: Wiri
 
     @app.get("/api/search", dependencies=OWN_SITE)
     def search(params: SearchParams = Depends(), _: str = Depends(need("viewer")), handle=Depends(reader)):
-        with _index_errors():
-            return Response(index.search_json(handle, params.filters()), media_type="application/json")
+        if not app.state.searches.acquire(blocking=False):
+            raise HTTPException(503, "too many searches at once, try again")
+        try:
+            with _index_errors():
+                return Response(index.search_json(handle, params.filters()), media_type="application/json")
+        finally:
+            app.state.searches.release()
 
 
 class _Paced(StreamingResponse):
     async def stream_response(self, send) -> None:
         await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
+        started, sent = time.monotonic(), 0
         async for chunk in self.body_iterator:
             with anyio.fail_after(sources.PROGRESS_SECONDS):
                 await send({"type": "http.response.body", "body": chunk, "more_body": True})
+            sent += len(chunk)
+            elapsed = time.monotonic() - started
+            if elapsed > sources.PROGRESS_SECONDS and sent < sources.STREAM_RATE * elapsed:
+                raise TimeoutError(f"the client reads slower than {sources.STREAM_RATE} bytes per second")
         await send({"type": "http.response.body", "body": b"", "more_body": False})
 
 
@@ -173,9 +187,8 @@ def _file_route(app: FastAPI, wiring: Wiring) -> None:
     def file(source: str, collection_path: str, item: str, request: Request,
              _: str = Depends(wiring.need("viewer")), handle=Depends(wiring.reader)):
         with _index_errors():
-            data = index.get(handle, source, collection_path)
-        entry = next((entry for entry in (data or {}).get("items", []) if entry["path"] == item), None)
-        if entry is None:
+            stored = index.media_type(handle, source, collection_path, item)
+        if stored is None:
             raise HTTPException(404, "not an item of an indexed collection")
         target = _source_of(wiring.by_name, source)
         path = f"{collection_path}/{item}" if collection_path else item
@@ -185,7 +198,7 @@ def _file_route(app: FastAPI, wiring: Wiring) -> None:
             raise HTTPException(503, "the source is busy, try again") from error
         except (OSError, ValueError, http.client.HTTPException) as error:
             raise HTTPException(404, "the item cannot be read from its source") from error
-        media_type, headers = _file_headers(entry["media_type"])
+        media_type, headers = _file_headers(stored)
         return _Paced(body.chunks, status_code=body.status, media_type=media_type, headers={**body.headers, **headers})
 
 
@@ -202,7 +215,7 @@ def _apply_edit(wiring: Wiring, handle: sqlite3.Connection, source: str, collect
     if unknown:
         raise HTTPException(422, f"not editable: {unknown}")
     target = _source_of(wiring.by_name, source)
-    if index.get(handle, source, collection_path) is None:
+    if not index.indexed(handle, source, collection_path):
         raise HTTPException(404, "not an indexed collection")
     path = f"{collection_path}/{collection.COLLECTION}" if collection_path else collection.COLLECTION
     updated = {**json.loads(target.read(path)), **changes}
@@ -217,17 +230,33 @@ def _apply_edit(wiring: Wiring, handle: sqlite3.Connection, source: str, collect
     return updated
 
 
+async def _edit_body(request: Request) -> dict:
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > EDIT_BYTES:
+            raise HTTPException(413, f"an edit is limited to {EDIT_BYTES} bytes")
+    try:
+        changes = json.loads(body)
+    except (ValueError, RecursionError) as error:
+        raise HTTPException(400, "the body is no JSON") from error
+    if not isinstance(changes, dict):
+        raise HTTPException(422, "the body must be a JSON object")
+    return changes
+
+
 def _write_routes(app: FastAPI, wiring: Wiring) -> None:
     @app.put("/api/collection/{source}", dependencies=OWN_SITE)
     async def edit(source: str, collection_path: str, request: Request,
                    _: str = Depends(wiring.need("editor")), handle=Depends(wiring.connection)):
+        if not app.state.edits.acquire(blocking=False):
+            raise HTTPException(429, "another edit is running, try again")
         try:
-            changes = json.loads(await request.body())
-        except (ValueError, RecursionError) as error:
-            raise HTTPException(400, "the body is no JSON") from error
-        if not isinstance(changes, dict):
-            raise HTTPException(422, "the body must be a JSON object")
-        return await run_in_threadpool(_apply_edit, wiring, handle, source, collection_path, changes)
+            changes = await _edit_body(request)
+            with _index_errors():
+                return await run_in_threadpool(_apply_edit, wiring, handle, source, collection_path, changes)
+        finally:
+            app.state.edits.release()
 
     @app.post("/api/reindex", dependencies=OWN_SITE)
     def reindex(_: str = Depends(wiring.need("administrator"))):
@@ -264,6 +293,8 @@ def create_app(config: Path, db: Path, groups_header: str | None, groups: dict[s
     app = FastAPI(title="Media Library", docs_url=None, redoc_url=None, openapi_url=None,
                   max_body_size=collection.METADATA_LIMIT)
     app.state.indexing = indexing
+    app.state.searches = threading.BoundedSemaphore(SEARCH_SLOTS)
+    app.state.edits = threading.BoundedSemaphore(EDIT_SLOTS)
     if groups_header is None:
         # Every caller is administrator here, so a DNS-rebinding page must not reach the app under a foreign host name.
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=LOOPBACK_HOSTS)

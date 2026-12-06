@@ -76,7 +76,7 @@ class Unreachable:
     def __init__(self, origin):
         self.origin = origin
 
-    def collections(self):
+    def collections(self, _deadline):
         raise OSError("share unreachable")
 
 
@@ -101,10 +101,11 @@ class Slow:
     def __init__(self, rows):
         self.rows = rows
 
-    def collections(self):
+    def collections(self, _deadline):
         for row in self.rows:
             time.sleep(0.05)
             yield row
+        time.sleep(0.05)
 
 
 def test_a_source_slower_than_its_time_budget_keeps_its_rows(library, monkeypatch):
@@ -114,6 +115,47 @@ def test_a_source_slower_than_its_time_budget_keeps_its_rows(library, monkeypatc
     assert index.build(db, [Slow(stored)]) == 2
     monkeypatch.setattr(index, "SOURCE_SECONDS", 0.01)
     assert index.build(db, [Slow(stored[:1])]) == 2
+    assert index.build(db, [Slow([])]) == 2
+
+
+def test_a_local_walk_stops_at_its_deadline_and_folder_limit(library, monkeypatch):
+    _, config, _ = library
+    source = sources.load(config)[0]
+    with pytest.raises(TimeoutError):
+        next(source.collections(time.monotonic() - 1))
+    monkeypatch.setattr(sources, "FOLDER_LIMIT", 2)
+    with pytest.raises(ValueError, match="more than 2 folders"):
+        list(source.collections(time.monotonic() + 60))
+
+
+def test_a_reader_holding_a_statement_never_aborts_a_build(library):
+    _, config, db = library
+    reader = index.connect(db, 60)
+    cursor = reader.execute("SELECT id FROM collections")
+    cursor.fetchone()
+    folder = config.parent / "lib" / "images" / "beavers" / "2026-12-03_lake-dawn"
+    document = json.loads((folder / "collection.json").read_text())
+    collection.seal(folder, {**document, "title": "Beaver at dusk"})
+    started = time.monotonic()
+    assert index.build(db, sources.load(config)) == 2
+    assert time.monotonic() - started < 5
+    assert "Beaver at dusk" in [row["title"] for row in index.search(index.connect(db), index.Filters())]
+    reader.close()
+
+
+def test_sources_whose_rows_cannot_be_written_keep_them_and_the_build_goes_on(library, tmp_path, monkeypatch,
+                                                                             capsys):
+    _, config, db = library
+    blocker = index.connect(db)
+    blocker.execute("BEGIN IMMEDIATE")
+    monkeypatch.setattr(index, "WRITE_SECONDS", 0.1)
+    try:
+        assert index.build(db, [*sources.load(config), sources.LocalSource("other", tmp_path / "lib")]) == 2
+    finally:
+        blocker.rollback()
+    errors = capsys.readouterr().err
+    assert "kept the previous rows of local" in errors
+    assert "kept the previous rows of other" in errors
 
 
 def test_a_source_above_the_metadata_budget_keeps_its_rows(library, monkeypatch):
@@ -127,10 +169,20 @@ def test_the_metadata_budget_counts_encoded_bytes(library, monkeypatch):
     folder = config.parent / "lib" / "images" / "beavers" / "2026-12-03_lake-dawn"
     document = json.loads((folder / "collection.json").read_text())
     (folder / "collection.json").write_text(json.dumps({**document, "description": "\U0001F600" * 5000}))
-    texts = [json.dumps(data, ensure_ascii=False) for _, data in sources.load(config)[0].collections()]
-    monkeypatch.setattr(index, "SOURCE_BYTES", sum(len(text) for text in texts) + 10)
+    found = list(sources.load(config)[0].collections(time.monotonic() + 60))
+    monkeypatch.setattr(index, "SOURCE_BYTES", sum(len(json.dumps(data, ensure_ascii=False).encode())
+                                                   for _, data in found) + 10)
     assert index.build(db, sources.load(config)) == 2
     assert "\U0001F600" not in index.search(index.connect(db), index.Filters())[0].get("description", "")
+
+
+def test_the_metadata_budget_counts_paths_and_text_as_held_in_memory(library, monkeypatch, capsys):
+    connection, config, db = library
+    stored = connection.execute("SELECT path, data FROM collections").fetchall()
+    monkeypatch.setattr(index, "SOURCE_BYTES", sum(len(row["path"].encode()) + len(row["data"].encode())
+                                                   for row in stored) + 10)
+    assert index.build(db, sources.load(config)) == 2
+    assert "kept the previous rows of local" in capsys.readouterr().err
 
 
 def test_only_one_build_runs_at_a_time(library):
@@ -194,6 +246,27 @@ def test_search_and_facets_stay_within_their_budgets(library, monkeypatch):
     monkeypatch.setattr(index, "FACET_LIMIT", 1)
     assert len(index.search(connection, index.Filters())) == 1
     assert len(index.facets(connection)["tag"]) == 1
+
+
+def test_the_search_budget_counts_utf8_bytes(library, monkeypatch):
+    connection, _, db = library
+    first = index.search(connection, index.Filters())[0]
+    document = {key: value for key, value in first.items() if key not in ("store", "path", "kind", "layout_subject")}
+    index.upsert(connection, "local", first["path"], {**document, "description": "\U0001F600" * 1000})
+    texts = [row["data"] for row in connection.execute("SELECT data FROM collections")]
+    monkeypatch.setattr(index, "SEARCH_BYTES", sum(len(text) for text in texts) + 10)
+    assert len(index.search(index.connect(db), index.Filters())) == 1
+
+
+def test_the_file_lookup_reads_the_items_table_without_the_stored_document(library):
+    connection = library[0]
+    path = "images/beavers/2026-12-03_lake-dawn"
+    assert index.media_type(connection, "local", path, "a.png") == "image/png"
+    with connection:
+        connection.execute("UPDATE collections SET data = '{}' WHERE path = ?", (path,))
+    assert index.media_type(connection, "local", path, "a.png") == "image/png"
+    assert index.media_type(connection, "local", path, "b.png") is None
+    assert index.media_type(connection, "other", path, "a.png") is None
 
 
 def test_cli_index_and_search(library, capsys):

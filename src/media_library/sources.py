@@ -28,6 +28,7 @@ CHUNK = 1 << 20
 READ_SECONDS = 120
 PROGRESS_BYTES = 64 << 10
 PROGRESS_SECONDS = 60
+STREAM_RATE = 64 << 10
 FOLDER_LIMIT = 10_000
 STREAM_SLOTS = 8
 
@@ -111,7 +112,7 @@ class Source(Protocol):
     @property
     def origin(self) -> str: ...
 
-    def collections(self) -> Iterator[tuple[str, dict | None]]: ...
+    def collections(self, deadline: float) -> Iterator[tuple[str, dict | None]]: ...
 
     def read(self, path: str) -> bytes: ...
 
@@ -126,6 +127,17 @@ def _parse(raw: bytes) -> dict | None:
     except (ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def _in_time(name: str, deadline: float) -> None:
+    if time.monotonic() > deadline:
+        raise TimeoutError(f"listing source {name!r} passed its deadline")
+
+
+def _counted(name: str, found: int) -> int:
+    if found > FOLDER_LIMIT:
+        raise ValueError(f"source {name!r} has more than {FOLDER_LIMIT} folders")
+    return found
 
 
 def _capped(response, limit: int) -> bytes:
@@ -204,12 +216,18 @@ class LocalSource:
     def origin(self) -> str:
         return f"local:{self.root}"
 
-    def collections(self) -> Iterator[tuple[str, dict | None]]:
-        for file in sorted(self.root.rglob(COLLECTION)):
-            relative = file.relative_to(self.root)
-            parent = relative.parent.as_posix()
+    def collections(self, deadline: float) -> Iterator[tuple[str, dict | None]]:
+        found = 0
+        for folder, folders, names in os.walk(self.root):
+            _in_time(self.name, deadline)
+            found = _counted(self.name, found + 1)
+            folders.sort()
+            if COLLECTION not in names:
+                continue
+            parent = Path(folder).relative_to(self.root).as_posix()
+            relative = COLLECTION if parent == "." else f"{parent}/{COLLECTION}"
             try:
-                data = _parse(read_beneath(self.root, relative.as_posix(), METADATA_LIMIT))
+                data = _parse(read_beneath(self.root, relative, METADATA_LIMIT))
             except (OSError, ValueError):
                 data = None
             yield ("" if parent == "." else parent), data
@@ -284,18 +302,18 @@ class WebDavSource:
                 children.add((path, entry.find(f".//{DAV}collection") is not None))
         return children
 
-    def collections(self) -> Iterator[tuple[str, dict | None]]:
+    def collections(self, deadline: float) -> Iterator[tuple[str, dict | None]]:
         pending, found = [""], 1
         while pending:
             folder = pending.pop()
+            _in_time(self.name, deadline)
             for path, is_dir in sorted(self._listing(folder)):
                 if is_dir:
-                    found += 1
-                    if found > FOLDER_LIMIT:
-                        raise ValueError(f"source {self.name!r} has more than {FOLDER_LIMIT} folders")
+                    found = _counted(self.name, found + 1)
                     pending.append(path + "/")
                 elif PurePosixPath(path).name == COLLECTION:
                     parent = PurePosixPath(path).parent.as_posix()
+                    _in_time(self.name, deadline)
                     try:
                         data = _parse(self.read(path))
                     except (OSError, ValueError, http.client.HTTPException):

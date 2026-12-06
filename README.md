@@ -48,6 +48,9 @@ Raster images, video and audio open in the browser; every other file, SVG includ
 `/api` request is refused (403) when the browser marks it as coming from another site (`Sec-Fetch-Site`), and files
 carry `Cross-Origin-Resource-Policy: same-origin`.
 
+Load limits: two searches run at once (a third gets 503), one edit at a time (another gets 429) with a body of at most
+1 MiB (413 above), and a download ends when the client reads slower than 64 KiB/s on average after its first minute.
+
 ### Local with Docker Compose
 
 ```bash

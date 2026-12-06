@@ -24,7 +24,8 @@ Infinito.Nexus behind OAuth2.
    `SHA256SUMS` back to the source. Rejected: read-only app, static page (operator choice).
 6. **RBAC via OAuth2 when enabled**: on Infinito.Nexus the role runs behind oauth2-proxy with `allowed_groups` from
    `rbac_group_path`; groups map to `viewer` (search, preview), `editor` (tags, metadata) and `administrator`
-   (sources). Without OAuth2 (local) the app binds to localhost only and treats requests as `administrator`.
+   (sources). Without OAuth2 (local) the app is reachable on loopback only (in Compose: the container port is published on
+   127.0.0.1) and treats requests as `administrator`.
 7. **Deploy**: Docker Compose for local use and the custom role `web-app-cst-media-library` in this repository
    (pattern of `web-app-cst-cosmos`), pinned by core in `meta/custom_roles.yml`.
 8. **Cosmos and designer**: the role declares the `cosmos` and `design` services; the app's CSS uses the designer
