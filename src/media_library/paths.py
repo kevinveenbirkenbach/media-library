@@ -1,3 +1,4 @@
+import contextlib
 import os
 import stat
 from pathlib import Path, PurePosixPath
@@ -17,7 +18,7 @@ def open_beneath(root: Path, path: str, flags: int) -> int:
     """Args:
         root: trusted directory; it may itself be reached through a symbolic link.
         path: relative path below root, checked by safe().
-        flags: READ or WRITE.
+        flags: READ or WRITE; WRITE also creates missing folders.
 
     Returns:
         A descriptor of a regular file below root, opened component by component without following any symbolic
@@ -27,6 +28,9 @@ def open_beneath(root: Path, path: str, flags: int) -> int:
     directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     try:
         for folder in folders:
+            if flags & os.O_CREAT:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(folder, 0o755, dir_fd=directory)
             child = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
             os.close(directory)
             directory = child

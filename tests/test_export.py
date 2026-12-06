@@ -60,6 +60,20 @@ def test_export_never_writes_through_a_symbolic_link(movie, tmp_path):
     assert not (tmp_path / "victim").exists()
 
 
+@pytest.mark.parametrize("link, target", [
+    ("models/beavers/2026-11-29_beaver-avatar", "movie/films/assets/avatar/model"),
+    ("models", "outside"),
+])
+def test_export_never_writes_through_a_linked_folder(movie, tmp_path, link, target):
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "lib" / link).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "lib" / link).symlink_to(tmp_path / target)
+    before = sorted((tmp_path / target).rglob("*"))
+    with pytest.raises(OSError):
+        run(movie, tmp_path)
+    assert sorted((tmp_path / target).rglob("*")) == before
+
+
 def test_export_writes_valid_collections_and_second_run_changes_nothing(movie, tmp_path):
     assert run(movie, tmp_path) == [
         "models/beavers/2026-11-29_beaver-avatar/beaver.blend",

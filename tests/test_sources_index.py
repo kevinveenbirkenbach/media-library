@@ -108,6 +108,17 @@ def test_build_skips_a_broken_collection(library, body):
     assert index.build(db, sources.load(config)) == 2
 
 
+@pytest.mark.parametrize("name, title", [(b"2026-12-01_text", "\ud800"), (b"2026-12-01_\xff", "Fine")])
+def test_build_skips_a_collection_that_is_not_utf8(library, name, title):
+    _, config, db = library
+    beavers = config.parent / "lib" / "images" / "beavers"
+    document = json.loads((beavers / "2026-12-03_lake-dawn" / "collection.json").read_text())
+    broken = beavers / os.fsdecode(name)
+    broken.mkdir()
+    (broken / "collection.json").write_text(json.dumps({**document, "title": title}))
+    assert index.build(db, sources.load(config)) == 2
+
+
 @pytest.mark.parametrize("plant", ["link", "fifo", "oversized"])
 def test_build_skips_a_collection_json_that_is_no_bounded_regular_file(library, monkeypatch, plant):
     _, config, db = library

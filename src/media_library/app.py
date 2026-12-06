@@ -1,6 +1,7 @@
 import hmac
 import json
 import os
+import re
 import sqlite3
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -18,6 +19,8 @@ from media_library import collection, index, rbac, sources
 EDITABLE = ("title", "creator", "date", "description", "subject", "tags", "rights")
 # The media type comes from whoever wrote the share, so an HTML or SVG asset must not run script on the app's origin.
 UNTRUSTED_FILE = {"Content-Security-Policy": "sandbox", "X-Content-Type-Options": "nosniff"}
+INLINE = re.compile(r"(image/(?!svg\+xml$)|video/|audio/)[a-z0-9.+-]+")
+WRITE_SITES = (None, "same-origin", "none")
 LOOPBACK_HOSTS = ["localhost", "127.0.0.1"]
 
 
@@ -137,14 +140,28 @@ def _file_route(app: FastAPI, wiring: Wiring) -> None:
             body = target.stream(path, request.headers.get("range"))
         except (OSError, ValueError) as error:
             raise HTTPException(404, "the item cannot be read from its source") from error
-        return StreamingResponse(body.chunks, status_code=body.status, media_type=entry["media_type"],
-                                 headers={**body.headers, **UNTRUSTED_FILE})
+        media_type, headers = _file_headers(entry["media_type"])
+        return StreamingResponse(body.chunks, status_code=body.status, media_type=media_type,
+                                 headers={**body.headers, **headers})
+
+
+def _file_headers(media_type: str) -> tuple[str, dict[str, str]]:
+    essence = media_type.split(";")[0].strip().lower()
+    if INLINE.fullmatch(essence):
+        return essence, UNTRUSTED_FILE
+    return "application/octet-stream", {**UNTRUSTED_FILE, "Content-Disposition": "attachment"}
+
+
+def _same_origin(request: Request) -> None:
+    if request.headers.get("sec-fetch-site") not in WRITE_SITES:
+        raise HTTPException(403, "writes are accepted only from the app's own pages")
 
 
 def _write_routes(app: FastAPI, wiring: Wiring) -> None:
     @app.put("/api/collection/{source}")
     async def edit(source: str, collection_path: str, request: Request, _: str = Depends(wiring.need("editor")),
                    handle=Depends(wiring.connection)):
+        _same_origin(request)
         changes = await request.json()
         if not isinstance(changes, dict):
             raise HTTPException(422, "body must be a JSON object")
@@ -159,12 +176,16 @@ def _write_routes(app: FastAPI, wiring: Wiring) -> None:
         problems = collection.metadata_problems(updated)
         if problems:
             raise HTTPException(422, problems)
-        target.write_text(path, json.dumps(updated, indent=2, ensure_ascii=False) + "\n")
+        text = json.dumps(updated, indent=2, ensure_ascii=False) + "\n"
+        if len(text.encode()) > collection.METADATA_LIMIT:
+            raise HTTPException(413, f"{collection.COLLECTION} would exceed {collection.METADATA_LIMIT} bytes")
+        target.write_text(path, text)
         index.upsert(handle, source, collection_path, updated)
         return updated
 
     @app.post("/api/reindex")
-    def reindex(_: str = Depends(wiring.need("administrator"))):
+    def reindex(request: Request, _: str = Depends(wiring.need("administrator"))):
+        _same_origin(request)
         return {"collections": index.build(wiring.db, wiring.by_name.values())}
 
 

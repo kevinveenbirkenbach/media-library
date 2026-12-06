@@ -37,8 +37,8 @@ def build(db: Path, sources: Iterable[Source]) -> int:
         sources: the configured sources.
 
     Returns:
-        The number of indexed collections; a collection.json that cannot be read, is no JSON object or fails the
-        schema is skipped with a line on stderr.
+        The number of indexed collections; a collection.json that cannot be read, is no JSON object, is not UTF-8
+        or fails the schema is skipped with a line on stderr.
     """
     connection = connect(db)
     with connection:
@@ -46,7 +46,7 @@ def build(db: Path, sources: Iterable[Source]) -> int:
         connection.execute("DELETE FROM search")
         for source in sources:
             for path, data in source.collections():
-                problems = ["unreadable or not a JSON object"] if data is None else metadata_problems(data)
+                problems = _problems(path, data)
                 if problems:
                     print(f"skipped {source.name}:/{path!r}: {'; '.join(problems)}", file=sys.stderr)
                     continue
@@ -54,6 +54,16 @@ def build(db: Path, sources: Iterable[Source]) -> int:
     count = connection.execute("SELECT count(*) FROM collections").fetchone()[0]
     connection.close()
     return count
+
+
+def _problems(path: str, data: dict | None) -> list[str]:
+    if data is None:
+        return ["unreadable or not a JSON object"]
+    try:
+        path.encode()
+    except UnicodeEncodeError:
+        return ["path is not UTF-8"]
+    return metadata_problems(data)
 
 
 def _insert(connection: sqlite3.Connection, source: str, path: str, data: dict) -> None:

@@ -1,3 +1,4 @@
+import http.client
 import io
 import json
 import threading
@@ -70,6 +71,17 @@ def test_webdav_source_indexes_reads_and_writes(dav, tmp_path):
     data["tags"].append("dawn")
     source.write_text(f"{path}/collection.json", json.dumps(data))
     assert json.loads((folder / "collection.json").read_text())["tags"] == ["lake", "dawn"]
+
+
+def test_webdav_truncated_collection_read_skips_only_that_collection(dav, monkeypatch):
+    url, _, _ = dav
+    source = sources.WebDavSource("cloud", url, TOKEN, PASSWORD)
+
+    def truncated(_path):
+        raise http.client.IncompleteRead(b"")
+
+    monkeypatch.setattr(source, "read", truncated)
+    assert list(source.collections()) == [("images/beavers/2026-12-03_lake dawn ü", None)]
 
 
 def test_webdav_wrong_password_fails_loud(dav):

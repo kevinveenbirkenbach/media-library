@@ -46,6 +46,28 @@ def test_seal_leaves_out_assets_behind_a_symbolic_link(folder, tmp_path):
     assert not any(name.startswith("linked/") for name in collection.asset_files(folder))
 
 
+def test_seal_never_hashes_a_file_swapped_for_a_link(folder, tmp_path, monkeypatch):
+    (tmp_path / "secret.txt").write_text("dummy")
+    listed = collection.asset_files
+
+    def swap(path):
+        names = listed(path)
+        (folder / "lake.png").unlink()
+        (folder / "lake.png").symlink_to(tmp_path / "secret.txt")
+        return names
+
+    monkeypatch.setattr(collection, "asset_files", swap)
+    with pytest.raises(OSError):
+        collection.seal(folder, META)
+
+
+def test_validate_never_follows_a_linked_collection_json(folder, tmp_path):
+    (tmp_path / "other.json").write_text((folder / "collection.json").read_text())
+    (folder / "collection.json").unlink()
+    (folder / "collection.json").symlink_to(tmp_path / "other.json")
+    assert collection.validate(folder)[0].startswith(f"{collection.COLLECTION}: ")
+
+
 def test_sealed_folder_is_valid(folder):
     assert collection.validate(folder) == []
     assert cli.main(["validate", str(folder)]) == 0

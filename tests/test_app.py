@@ -103,6 +103,68 @@ def test_file_response_cannot_run_script_on_the_app_origin(setup):
         "sandbox", "nosniff")
 
 
+@pytest.mark.parametrize("item, content_type, disposition", [
+    ("a.png", "image/png", None),
+    ("v.mp4", "video/mp4", None),
+    ("x.svg", "application/octet-stream", "attachment"),
+    ("page.html", "application/octet-stream", "attachment"),
+])
+def test_file_route_shows_only_raster_images_video_and_audio_inline(setup, item, content_type, disposition):
+    _, _, folder = setup
+    for name in ("v.mp4", "x.svg", "page.html"):
+        (folder / name).write_bytes(b"<svg xmlns='http://www.w3.org/2000/svg' onload='alert(1)'/>")
+    collection.seal(folder, json.loads((folder / "collection.json").read_text()))
+    response = client(setup, oauth2=True).get("/api/file/local", params={"collection_path": PATH, "item": item},
+                                              headers=as_group("viewer"))
+    assert (response.headers["content-type"], response.headers.get("content-disposition")) == (
+        content_type, disposition)
+
+
+@pytest.mark.parametrize("media_type, served", [
+    ("Audio/FLAC; x=y", "audio/flac"),
+    ("IMAGE/SVG+XML", "application/octet-stream"),
+    ("text/html", "application/octet-stream"),
+    ("image/png\r\nSet-Cookie: x", "application/octet-stream"),
+])
+def test_stored_media_types_are_normalised_before_they_are_served(media_type, served):
+    assert app_module._file_headers(media_type)[0] == served
+
+
+@pytest.mark.parametrize("site, status", [
+    (None, 200), ("same-origin", 200), ("none", 200), ("same-site", 403), ("cross-site", 403),
+])
+def test_writes_are_accepted_only_from_the_apps_own_pages(setup, site, status):
+    web = client(setup, oauth2=True)
+    _, _, folder = setup
+    headers = as_group("administrator") | ({"Sec-Fetch-Site": site} if site else {})
+    assert web.post("/api/reindex", headers=headers).status_code == status
+    response = web.put("/api/collection/local", params={"collection_path": PATH}, json={"title": "Moved"},
+                       headers=headers)
+    assert response.status_code == status
+    assert (json.loads((folder / "collection.json").read_text())["title"] == "Moved") == (status == 200)
+
+
+def test_edit_larger_than_the_read_cap_is_refused(setup, monkeypatch):
+    web = client(setup, oauth2=True)
+    _, _, folder = setup
+    before = (folder / "collection.json").read_text()
+    monkeypatch.setattr(collection, "METADATA_LIMIT", len(before.encode()) + 100)
+    response = web.put("/api/collection/local", params={"collection_path": PATH}, json={"description": "x" * 200},
+                       headers=as_group("editor"))
+    assert response.status_code == 413
+    assert (folder / "collection.json").read_text() == before
+
+
+def test_edit_with_a_lone_surrogate_is_refused(setup):
+    web = client(setup, oauth2=True)
+    _, _, folder = setup
+    before = (folder / "collection.json").read_text()
+    response = web.put("/api/collection/local", params={"collection_path": PATH}, content=b'{"title": "\\ud800"}',
+                       headers=as_group("editor") | {"Content-Type": "application/json"})
+    assert response.status_code == 422
+    assert (folder / "collection.json").read_text() == before
+
+
 def test_editor_cannot_write_a_collection_outside_the_index(setup):
     web = client(setup, oauth2=True)
     _, _, folder = setup

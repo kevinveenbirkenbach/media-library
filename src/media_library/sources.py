@@ -1,4 +1,5 @@
 import base64
+import http.client
 import ipaddress
 import json
 import os
@@ -182,7 +183,7 @@ class WebDavSource:
                     parent = PurePosixPath(path).parent.as_posix()
                     try:
                         data = _parse(self.read(path))
-                    except (OSError, ValueError):
+                    except (OSError, ValueError, http.client.HTTPException):
                         data = None
                     yield ("" if parent == "." else parent), data
 

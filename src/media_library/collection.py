@@ -1,6 +1,7 @@
 import hashlib
 import json
 import mimetypes
+import os
 import re
 from functools import cache
 from importlib.resources import files
@@ -9,7 +10,7 @@ from pathlib import Path
 import jsonschema
 from license_expression import get_spdx_licensing
 
-from media_library.paths import read_beneath, write_beneath
+from media_library.paths import READ, open_beneath, read_beneath, write_beneath
 
 COLLECTION = "collection.json"
 SUMS = "SHA256SUMS"
@@ -47,6 +48,14 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def digest(root: Path, path: str) -> tuple[str, int]:
+    """Returns:
+        The SHA-256 hex digest and the size of the regular file path below root, read through open_beneath.
+    """
+    with os.fdopen(open_beneath(root, path, READ), "rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest(), os.fstat(handle.fileno()).st_size
+
+
 def asset_files(folder: Path) -> list[str]:
     """Returns:
         The regular files below folder except collection.json and SHA256SUMS, without paths through a symbolic link.
@@ -60,17 +69,18 @@ def asset_files(folder: Path) -> list[str]:
     )
 
 
-def scan(folder: Path) -> list[dict]:
-    return [
-        {
+def scan(root: Path, folder: str) -> list[dict]:
+    items = []
+    for name in asset_files(root / folder):
+        checksum, size = digest(root, f"{folder}/{name}")
+        items.append({
             "path": name,
-            "sha256": sha256(folder / name),
-            "size": (folder / name).stat().st_size,
+            "sha256": checksum,
+            "size": size,
             # RFC 2046 names application/octet-stream the type of unknown binary data.
             "media_type": _TYPES.guess_type(name, strict=False)[0] or "application/octet-stream",
-        }
-        for name in asset_files(folder)
-    ]
+        })
+    return items
 
 
 def sums_text(items: list[dict]) -> str:
@@ -79,30 +89,44 @@ def sums_text(items: list[dict]) -> str:
 
 def seal(folder: Path, meta: dict) -> dict:
     """Args:
-        folder: the collection folder.
+        folder: the collection folder, trusted up to its parent.
+        meta: see seal_beneath.
+    """
+    folder = folder.resolve()
+    return seal_beneath(folder.parent, folder.name, meta)
+
+
+def seal_beneath(root: Path, folder: str, meta: dict) -> dict:
+    """Args:
+        root: trusted directory; every path below it is opened through open_beneath.
+        folder: the collection folder relative to root.
         meta: Dublin Core fields of collection.json; its items are replaced by a fresh scan.
 
     Returns:
         The written collection.
     """
-    collection = {**{key: value for key, value in meta.items() if key != "items"}, "items": scan(folder)}
+    collection = {**{key: value for key, value in meta.items() if key != "items"}, "items": scan(root, folder)}
     problems = metadata_problems(collection)
     if problems:
         raise ValueError("; ".join(problems))
     for name, text in ((COLLECTION, json.dumps(collection, indent=2, ensure_ascii=False) + "\n"),
                        (SUMS, sums_text(collection["items"]))):
         try:
-            current = read_beneath(folder, name, METADATA_LIMIT)
+            current = read_beneath(root, f"{folder}/{name}", METADATA_LIMIT)
         except FileNotFoundError:
             current = None
         if current != text.encode():
-            write_beneath(folder, name, text.encode())
+            write_beneath(root, f"{folder}/{name}", text.encode())
     return collection
 
 
 def metadata_problems(collection: dict) -> list[str]:
-    problems = [f"schema: {error.json_path}: {error.message}"
-                for error in jsonschema.Draft202012Validator(schema()).iter_errors(collection)]
+    try:
+        json.dumps(collection, ensure_ascii=False).encode()
+        problems = [f"schema: {error.json_path}: {error.message}"
+                    for error in jsonschema.Draft202012Validator(schema()).iter_errors(collection)]
+    except (UnicodeEncodeError, RecursionError) as error:
+        return [f"collection: {type(error).__name__}"]
     rights = collection.get("rights")
     if isinstance(rights, str) and not rights_valid(rights):
         problems.append(f"rights: {rights!r} is neither an SPDX id nor LicenseRef-*")
@@ -116,10 +140,11 @@ def validate(folder: Path) -> list[str]:
     Returns:
         One line per problem; empty when the folder is valid.
     """
+    folder = folder.resolve()
     problems = [] if FOLDER_NAME.match(folder.name) else [f"folder: {folder.name!r} is not <date>_<slug>"]
     try:
-        collection = json.loads((folder / COLLECTION).read_text())
-    except (OSError, ValueError) as error:
+        collection = json.loads(read_beneath(folder.parent, f"{folder.name}/{COLLECTION}", METADATA_LIMIT))
+    except (OSError, ValueError, RecursionError) as error:
         return [*problems, f"{COLLECTION}: {error}"]
     metadata = metadata_problems(collection)
     if metadata:
@@ -134,15 +159,19 @@ def _item_problems(folder: Path, items: list[dict]) -> list[str]:
     problems += [f"extra: {name}" for name in sorted(on_disk - listed.keys())]
     for name in sorted(listed.keys() & on_disk):
         item = listed[name]
-        if (folder / name).stat().st_size != item["size"] or sha256(folder / name) != item["sha256"]:
+        try:
+            unchanged = digest(folder.parent, f"{folder.name}/{name}") == (item["sha256"], item["size"])
+        except OSError:
+            unchanged = False
+        if not unchanged:
             problems.append(f"changed: {name}")
     return problems
 
 
 def _sums_problems(folder: Path, items: list[dict]) -> list[str]:
     try:
-        sums = (folder / SUMS).read_text()
-    except OSError as error:
+        sums = read_beneath(folder.parent, f"{folder.name}/{SUMS}", METADATA_LIMIT).decode()
+    except (OSError, ValueError) as error:
         return [f"{SUMS}: {error}"]
     if sums != sums_text(sorted(items, key=lambda item: item["path"])):
         return [f"{SUMS}: does not match {COLLECTION}"]

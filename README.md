@@ -44,6 +44,9 @@ Roles: `viewer` searches and previews, `editor` also edits metadata, `administra
 OAuth2 every request is `administrator`, so `media-library serve` refuses any non-loopback address and the app answers
 only requests for the host names `localhost` and `127.0.0.1`.
 
+Raster images, video and audio open in the browser; every other file, SVG included, is served as a download. Edits
+and reindexing are refused (403) when the browser marks the request as coming from another site (`Sec-Fetch-Site`).
+
 ### Local with Docker Compose
 
 ```bash

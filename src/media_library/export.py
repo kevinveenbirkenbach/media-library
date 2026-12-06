@@ -1,3 +1,4 @@
+import contextlib
 import os
 import re
 import shutil
@@ -25,11 +26,9 @@ def _files(base: Path, entry: str) -> list[tuple[Path, str]]:
 
 
 def _copy(source: Path, library: Path, relative: str) -> bool:
-    target = library / relative
-    if target.is_file() and target.stat().st_size == source.stat().st_size \
-            and collection.sha256(target) == collection.sha256(source):
-        return False
-    target.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(FileNotFoundError):
+        if collection.digest(library, relative) == (collection.sha256(source), source.stat().st_size):
+            return False
     with source.open("rb") as reader, os.fdopen(open_beneath(library, relative, WRITE), "wb") as writer:
         shutil.copyfileobj(reader, writer)
     return True
@@ -48,14 +47,14 @@ def export(movie: Path, mapping: Path, sources_md: Path, library: Path) -> list[
         The library-relative paths of every file copied; empty when the library already matched.
     """
     known = source_ids(sources_md)
+    library.mkdir(parents=True, exist_ok=True)
     copied: list[str] = []
     for entry in tomllib.loads(mapping.read_text())["collection"]:
         rel = _library_path(entry, known, sources_md.name)
-        folder = library / rel
         for source, name in _inputs(movie, entry):
             if _copy(source, library, f"{rel}/{name}"):
                 copied.append(f"{rel}/{name}")
-        collection.seal(folder, _meta(entry))
+        collection.seal_beneath(library, rel.as_posix(), _meta(entry))
     return copied
 
 
