@@ -108,6 +108,9 @@ def _loopback(host: str | None) -> bool:
 class Source(Protocol):
     name: str
 
+    @property
+    def origin(self) -> str: ...
+
     def collections(self) -> Iterator[tuple[str, dict | None]]: ...
 
     def read(self, path: str) -> bytes: ...
@@ -197,6 +200,10 @@ class LocalSource:
     name: str
     root: Path
 
+    @property
+    def origin(self) -> str:
+        return f"local:{self.root}"
+
     def collections(self) -> Iterator[tuple[str, dict | None]]:
         for file in sorted(self.root.rglob(COLLECTION)):
             relative = file.relative_to(self.root)
@@ -238,6 +245,10 @@ class WebDavSource:
         if parsed.scheme != "https" and not (parsed.scheme == "http" and _loopback(parsed.hostname)):
             raise ValueError(f"source {self.name!r}: url must be https (http only on loopback), got {self.url!r}")
         self.slots = threading.BoundedSemaphore(STREAM_SLOTS)
+
+    @property
+    def origin(self) -> str:
+        return f"webdav:{self.url}"
 
     def _request(self, method: str, path: str, data: bytes | None = None, headers: dict | None = None):
         token = base64.b64encode(f"{self.user}:{self.password}".encode()).decode()

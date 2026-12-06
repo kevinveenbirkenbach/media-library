@@ -18,6 +18,7 @@ SUMS = "SHA256SUMS"
 META_FILES = {COLLECTION, SUMS}
 METADATA_LIMIT = 4 << 20
 PROBLEM_LIMIT = 20
+PROBLEM_CHARS = 500
 FOLDER_NAME = re.compile(r"^\d{4}-\d{2}-\d{2}_[a-z0-9]+(-[a-z0-9]+)*$")
 
 # The default constructor reads no /etc/mime.types, so media types do not differ between hosts.
@@ -124,7 +125,7 @@ def metadata_problems(collection: dict) -> list[str]:
     rights = collection.get("rights")
     if isinstance(rights, str) and not rights_valid(rights):
         problems.append(f"rights: {rights!r} is neither an SPDX id nor LicenseRef-*")
-    return problems
+    return [problem[:PROBLEM_CHARS] for problem in problems]
 
 
 def validate(folder: Path) -> list[str]:

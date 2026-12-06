@@ -1,5 +1,7 @@
 import json
 import os
+import sqlite3
+import time
 
 import pytest
 
@@ -71,22 +73,119 @@ def test_rebuild_replaces_rows(library):
 class Unreachable:
     name = "local"
 
+    def __init__(self, origin):
+        self.origin = origin
+
     def collections(self):
         raise OSError("share unreachable")
 
 
 def test_a_failing_source_keeps_its_rows_and_a_removed_source_loses_them(library, tmp_path):
-    _, _, db = library
+    _, config, db = library
     other = sources.LocalSource("other", tmp_path / "lib")
-    assert index.build(db, [Unreachable(), other]) == 4
+    assert index.build(db, [Unreachable(sources.load(config)[0].origin), other]) == 4
     assert index.build(db, [other]) == 2
     assert index.build(db, []) == 0
+
+
+def test_a_source_moved_to_another_origin_loses_its_rows_even_when_its_listing_fails(library):
+    _, config, db = library
+    assert index.build(db, [Unreachable("local:/elsewhere")]) == 0
+    assert index.build(db, sources.load(config)) == 2
+
+
+class Slow:
+    name = "local"
+    origin = "local:/slow"
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    def collections(self):
+        for row in self.rows:
+            time.sleep(0.05)
+            yield row
+
+
+def test_a_source_slower_than_its_time_budget_keeps_its_rows(library, monkeypatch):
+    connection, _, db = library
+    rows = connection.execute("SELECT path, data FROM collections")
+    stored = [(row["path"], json.loads(row["data"])) for row in rows]
+    assert index.build(db, [Slow(stored)]) == 2
+    monkeypatch.setattr(index, "SOURCE_SECONDS", 0.01)
+    assert index.build(db, [Slow(stored[:1])]) == 2
 
 
 def test_a_source_above_the_metadata_budget_keeps_its_rows(library, monkeypatch):
     _, config, db = library
     monkeypatch.setattr(index, "SOURCE_BYTES", 10)
     assert index.build(db, sources.load(config)) == 2
+
+
+def test_the_metadata_budget_counts_encoded_bytes(library, monkeypatch):
+    _, config, db = library
+    folder = config.parent / "lib" / "images" / "beavers" / "2026-12-03_lake-dawn"
+    document = json.loads((folder / "collection.json").read_text())
+    (folder / "collection.json").write_text(json.dumps({**document, "description": "\U0001F600" * 5000}))
+    texts = [json.dumps(data, ensure_ascii=False) for _, data in sources.load(config)[0].collections()]
+    monkeypatch.setattr(index, "SOURCE_BYTES", sum(len(text) for text in texts) + 10)
+    assert index.build(db, sources.load(config)) == 2
+    assert "\U0001F600" not in index.search(index.connect(db), index.Filters())[0].get("description", "")
+
+
+def test_only_one_build_runs_at_a_time(library):
+    _, config, db = library
+    with index._BUILDING:
+        with pytest.raises(index.BuildRunning):
+            index.build(db, sources.load(config))
+
+
+def test_rejected_collections_log_bounded_lines(library, monkeypatch, capsys):
+    _, config, db = library
+    beavers = config.parent / "lib" / "images" / "beavers"
+    document = json.loads((beavers / "2026-12-03_lake-dawn" / "collection.json").read_text())
+    for number in range(5):
+        broken = beavers / f"2026-12-0{number}_broken"
+        broken.mkdir()
+        (broken / "collection.json").write_text(json.dumps({**document, "description": "0" * 200_000}))
+    monkeypatch.setattr(index, "LOG_LIMIT", 2)
+    assert index.build(db, sources.load(config)) == 2
+    lines = capsys.readouterr().err.splitlines()
+    assert len(lines) == 3
+    assert max(len(line) for line in lines) < 2 * collection.PROBLEM_LIMIT * collection.PROBLEM_CHARS
+
+
+def test_search_json_carries_the_rows_of_search(library):
+    connection = library[0]
+    for filters in (index.Filters(), index.Filters("lake"), index.Filters(tag="aerial"), index.Filters("zeppelin")):
+        assert json.loads(index.search_json(connection, filters)) == index.search(connection, filters)
+
+
+@pytest.mark.parametrize("query", [" ".join(f"w{number}" for number in range(17)), "a." * 17])
+def test_a_query_above_the_word_budget_is_refused(library, query):
+    with pytest.raises(ValueError, match="words"):
+        index.search(library[0], index.Filters(query))
+
+
+def test_repeated_and_punctuation_only_terms_cost_nothing(library):
+    connection = library[0]
+    assert paths(index.search(connection, index.Filters(" ".join(["lake"] * 50)))) == [
+        "images/beavers/2026-12-03_lake-dawn"]
+    assert index.search(connection, index.Filters("!!! ...")) == []
+
+
+def test_a_statement_past_the_connection_deadline_is_interrupted(library):
+    _, _, db = library
+    connection = index.connect(db, 0)
+    with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+        connection.execute("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 1000000)"
+                           " SELECT count(*) FROM n").fetchone()
+
+
+def test_search_sorts_ids_by_the_order_index(library):
+    plan = " ".join(row[3] for row in library[0].execute(
+        "EXPLAIN QUERY PLAN SELECT c.id FROM collections c ORDER BY c.date DESC, c.source, c.path"))
+    assert "TEMP B-TREE" not in plan
 
 
 def test_search_and_facets_stay_within_their_budgets(library, monkeypatch):

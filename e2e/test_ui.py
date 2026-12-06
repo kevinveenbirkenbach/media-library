@@ -84,6 +84,7 @@ def server(tmp_path):
     config = tmp_path / "sources.toml"
     config.write_text('[[sources]]\nname = "local"\ntype = "local"\npath = "lib"\n')
     web = app_module.create_app(config, tmp_path / "index.sqlite", HEADER, GROUPS, PROXY)
+    web.state.indexing.join()
     instance = uvicorn.Server(uvicorn.Config(web, host="127.0.0.1", port=0, log_level="error"))
     thread = threading.Thread(target=instance.run, daemon=True)
     thread.start()

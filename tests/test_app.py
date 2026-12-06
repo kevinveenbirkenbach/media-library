@@ -2,11 +2,12 @@ import json
 import threading
 import time
 
+import anyio
 import pytest
 from fastapi.testclient import TestClient
 
 from media_library import app as app_module
-from media_library import cli, collection, rbac, sources
+from media_library import cli, collection, index, rbac, sources
 
 GROUPS = {"viewer": "/roles/web-app-cst-media-library/viewer",
           "editor": "/roles/web-app-cst-media-library/editor",
@@ -31,9 +32,10 @@ def setup(tmp_path):
 
 def client(setup, oauth2):
     config, db, _ = setup
-    return TestClient(app_module.create_app(config, db, HEADER if oauth2 else None, GROUPS if oauth2 else {},
-                                            PROXY if oauth2 else None),
-                      base_url="http://localhost")
+    app = app_module.create_app(config, db, HEADER if oauth2 else None, GROUPS if oauth2 else {},
+                                PROXY if oauth2 else None)
+    app.state.indexing.join()
+    return TestClient(app, base_url="http://localhost")
 
 
 def as_group(role):
@@ -101,8 +103,8 @@ def test_file_route_serves_only_listed_items(setup, item):
 def test_file_response_cannot_run_script_on_the_app_origin(setup):
     web = client(setup, oauth2=True)
     response = web.get("/api/file/local", params={"collection_path": PATH, "item": "a.png"}, headers=as_group("viewer"))
-    assert (response.headers["content-security-policy"], response.headers["x-content-type-options"]) == (
-        "sandbox", "nosniff")
+    assert (response.headers["content-security-policy"], response.headers["x-content-type-options"],
+            response.headers["cross-origin-resource-policy"]) == ("sandbox", "nosniff", "same-origin")
 
 
 @pytest.mark.parametrize("item, content_type, disposition", [
@@ -149,6 +151,81 @@ def test_writes_are_accepted_only_from_the_apps_own_pages(setup, site, status):
     assert (json.loads((folder / "collection.json").read_text())["title"] == "Moved") == (status == 200)
 
 
+@pytest.mark.parametrize("site, status", [
+    (None, 200), ("same-origin", 200), ("none", 200), ("same-site", 403), ("cross-site", 403),
+])
+@pytest.mark.parametrize("path, params", [
+    ("/api/me", {}), ("/api/facets", {}), ("/api/search", {"q": "lake"}),
+    ("/api/file/local", {"collection_path": PATH, "item": "a.png"}), ("/api/file/local", {"collection_path": PATH,
+                                                                                          "item": "missing.png"}),
+])
+def test_reads_answer_only_the_apps_own_pages(setup, site, status, path, params):
+    headers = as_group("viewer") | ({"Sec-Fetch-Site": site} if site else {})
+    response = client(setup, oauth2=True).get(path, params=params, headers=headers)
+    assert (response.status_code == 403) == (status == 403)
+
+
+def test_a_viewers_edit_body_is_never_parsed(setup):
+    response = client(setup, oauth2=True).put("/api/collection/local", params={"collection_path": PATH},
+                                              content=b"{not json", headers=as_group("viewer") | {
+                                                  "Content-Type": "application/json"})
+    assert response.status_code == 403
+
+
+def test_an_editors_broken_body_is_refused(setup):
+    response = client(setup, oauth2=True).put("/api/collection/local", params={"collection_path": PATH},
+                                              content=b"[" * 100_000, headers=as_group("editor") | {
+                                                  "Content-Type": "application/json"})
+    assert response.status_code == 400
+
+
+def test_reindex_during_a_running_build_is_refused(setup):
+    web = client(setup, oauth2=True)
+    with index._BUILDING:
+        assert web.post("/api/reindex", headers=as_group("administrator")).status_code == 409
+
+
+def test_a_query_above_the_word_budget_gets_422(setup):
+    response = client(setup, oauth2=True).get("/api/search", params={"q": "a." * 40}, headers=as_group("viewer"))
+    assert response.status_code == 422
+
+
+def test_start_rebuilds_an_index_that_exists(setup):
+    config, db, _ = setup
+    index.connect(db).close()
+    app = app_module.create_app(config, db, None, {}, None)
+    app.state.indexing.join()
+    assert [row["path"] for row in TestClient(app, base_url="http://localhost").get("/api/search").json()] == [PATH]
+
+
+def test_start_drops_rows_of_a_source_moved_elsewhere_before_it_serves(setup, monkeypatch):
+    config, db, _ = setup
+    client(setup, oauth2=False)
+    (config.parent / "empty").mkdir()
+    config.write_text('[[sources]]\nname = "local"\ntype = "local"\npath = "empty"\n')
+    monkeypatch.setattr(index, "build", lambda *_args: 0)
+    web = TestClient(app_module.create_app(config, db, None, {}, None), base_url="http://localhost")
+    assert web.get("/api/search").json() == []
+    response = web.get("/api/file/local", params={"collection_path": PATH, "item": "a.png"})
+    assert response.status_code == 404
+
+
+def test_a_client_that_stops_reading_loses_its_stream(monkeypatch):
+    monkeypatch.setattr(sources, "PROGRESS_SECONDS", 0.1)
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+        if len(sent) > 2:
+            await anyio.sleep_forever()
+
+    response = app_module._Paced(iter([b"a", b"b", b"c"]))
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        anyio.run(response.stream_response, send)
+    assert time.monotonic() - started < 5
+
+
 def test_edit_larger_than_the_read_cap_is_refused(setup, monkeypatch):
     web = client(setup, oauth2=True)
     _, _, folder = setup
@@ -164,7 +241,7 @@ def test_body_above_the_cap_is_refused_before_it_is_parsed(setup, monkeypatch):
     monkeypatch.setattr(collection, "METADATA_LIMIT", 1000)
     response = client(setup, oauth2=True).put("/api/collection/local", params={"collection_path": PATH},
                                               content=b'{"a":[' + b"[]," * 1000 + b"[]]}",
-                                              headers={"content-type": "application/json"})
+                                              headers=as_group("editor") | {"content-type": "application/json"})
     assert response.status_code == 413
 
 

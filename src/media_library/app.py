@@ -3,15 +3,18 @@ import http.client
 import json
 import os
 import sqlite3
+import threading
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib.resources import files
 from importlib.resources.abc import Traversable
 from pathlib import Path
-from typing import Annotated
 
-from fastapi import Body, Depends, FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, StreamingResponse
+import anyio
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -19,15 +22,17 @@ from media_library import collection, index, rbac, sources
 
 EDITABLE = ("title", "creator", "date", "description", "subject", "tags", "rights")
 # The media type comes from whoever wrote the share, so an HTML or SVG asset must not run script on the app's origin.
-UNTRUSTED_FILE = {"Content-Security-Policy": "sandbox", "X-Content-Type-Options": "nosniff"}
+UNTRUSTED_FILE = {"Content-Security-Policy": "sandbox", "X-Content-Type-Options": "nosniff",
+                  "Cross-Origin-Resource-Policy": "same-origin"}
 INLINE = frozenset({
     "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/bmp",
     "video/mp4", "video/webm", "video/ogg", "video/quicktime",
     "audio/mpeg", "audio/ogg", "audio/wav", "audio/x-wav", "audio/flac", "audio/mp4", "audio/webm", "audio/aac",
 })
 PAGE_HEADERS = {"Content-Security-Policy": "frame-ancestors 'none'"}
-WRITE_SITES = (None, "same-origin", "none")
+OWN_SITES = (None, "same-origin", "none")
 LOOPBACK_HOSTS = ["localhost", "127.0.0.1"]
+QUERY_SECONDS = 10
 
 
 @dataclass(frozen=True)
@@ -57,12 +62,14 @@ class Wiring:
         by_name: configured sources by name.
         need: role level to a FastAPI dependency returning the caller's role, or raising 403.
         connection: FastAPI dependency yielding an index connection.
+        reader: FastAPI dependency yielding an index connection whose statements stop after QUERY_SECONDS.
     """
 
     db: Path
     by_name: dict[str, sources.Source]
     need: Callable[[str], Callable[[Request], str]]
     connection: Callable[[], Iterator[sqlite3.Connection]]
+    reader: Callable[[], Iterator[sqlite3.Connection]]
 
 
 def _check_groups(groups_header: str | None, groups: dict[str, str], proxy: tuple[str, str] | None) -> None:
@@ -76,9 +83,9 @@ def _check_groups(groups_header: str | None, groups: dict[str, str], proxy: tupl
         raise ValueError(f"oauth2 needs a group path for {missing}")
 
 
-def _connector(db: Path) -> Callable[[], Iterator[sqlite3.Connection]]:
+def _connector(db: Path, seconds: float | None) -> Callable[[], Iterator[sqlite3.Connection]]:
     def connection():
-        handle = index.connect(db)
+        handle = index.connect(db, seconds)
         try:
             yield handle
         finally:
@@ -112,31 +119,61 @@ def _source_of(by_name: dict[str, sources.Source], name: str) -> sources.Source:
     return by_name[name]
 
 
+def _own_site(request: Request) -> None:
+    if request.headers.get("sec-fetch-site") not in OWN_SITES:
+        raise HTTPException(403, "the API answers only the app's own pages")
+
+
+OWN_SITE = [Depends(_own_site)]
+
+
+@contextmanager
+def _index_errors() -> Iterator[None]:
+    try:
+        yield
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    except sqlite3.OperationalError as error:
+        raise HTTPException(503, "the index is busy, try again") from error
+
+
 def _read_routes(app: FastAPI, document: Traversable, oauth2: bool, wiring: Wiring) -> None:
-    need, connection = wiring.need, wiring.connection
+    need, reader = wiring.need, wiring.reader
 
     @app.get("/", response_class=HTMLResponse)
     def page(_: str = Depends(need("viewer"))):
         return HTMLResponse(document.read_text(), headers=PAGE_HEADERS)
 
-    @app.get("/api/me")
+    @app.get("/api/me", dependencies=OWN_SITE)
     def me(current: str = Depends(need("viewer"))):
         return {"role": current, "oauth2": oauth2}
 
-    @app.get("/api/facets")
-    def facets(_: str = Depends(need("viewer")), handle=Depends(connection)):
-        return index.facets(handle)
+    @app.get("/api/facets", dependencies=OWN_SITE)
+    def facets(_: str = Depends(need("viewer")), handle=Depends(reader)):
+        with _index_errors():
+            return index.facets(handle)
 
-    @app.get("/api/search")
-    def search(params: SearchParams = Depends(), _: str = Depends(need("viewer")), handle=Depends(connection)):
-        return index.search(handle, params.filters())
+    @app.get("/api/search", dependencies=OWN_SITE)
+    def search(params: SearchParams = Depends(), _: str = Depends(need("viewer")), handle=Depends(reader)):
+        with _index_errors():
+            return Response(index.search_json(handle, params.filters()), media_type="application/json")
+
+
+class _Paced(StreamingResponse):
+    async def stream_response(self, send) -> None:
+        await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
+        async for chunk in self.body_iterator:
+            with anyio.fail_after(sources.PROGRESS_SECONDS):
+                await send({"type": "http.response.body", "body": chunk, "more_body": True})
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
 
 
 def _file_route(app: FastAPI, wiring: Wiring) -> None:
-    @app.get("/api/file/{source}")
+    @app.get("/api/file/{source}", dependencies=OWN_SITE)
     def file(source: str, collection_path: str, item: str, request: Request,
-             _: str = Depends(wiring.need("viewer")), handle=Depends(wiring.connection)):
-        data = index.get(handle, source, collection_path)
+             _: str = Depends(wiring.need("viewer")), handle=Depends(wiring.reader)):
+        with _index_errors():
+            data = index.get(handle, source, collection_path)
         entry = next((entry for entry in (data or {}).get("items", []) if entry["path"] == item), None)
         if entry is None:
             raise HTTPException(404, "not an item of an indexed collection")
@@ -149,8 +186,7 @@ def _file_route(app: FastAPI, wiring: Wiring) -> None:
         except (OSError, ValueError, http.client.HTTPException) as error:
             raise HTTPException(404, "the item cannot be read from its source") from error
         media_type, headers = _file_headers(entry["media_type"])
-        return StreamingResponse(body.chunks, status_code=body.status, media_type=media_type,
-                                 headers={**body.headers, **headers})
+        return _Paced(body.chunks, status_code=body.status, media_type=media_type, headers={**body.headers, **headers})
 
 
 def _file_headers(media_type: str) -> tuple[str, dict[str, str]]:
@@ -160,45 +196,53 @@ def _file_headers(media_type: str) -> tuple[str, dict[str, str]]:
     return "application/octet-stream", {**UNTRUSTED_FILE, "Content-Disposition": "attachment"}
 
 
-def _same_origin(request: Request) -> None:
-    if request.headers.get("sec-fetch-site") not in WRITE_SITES:
-        raise HTTPException(403, "writes are accepted only from the app's own pages")
+def _apply_edit(wiring: Wiring, handle: sqlite3.Connection, source: str, collection_path: str,
+                changes: dict) -> dict:
+    unknown = sorted(set(changes) - set(EDITABLE))
+    if unknown:
+        raise HTTPException(422, f"not editable: {unknown}")
+    target = _source_of(wiring.by_name, source)
+    if index.get(handle, source, collection_path) is None:
+        raise HTTPException(404, "not an indexed collection")
+    path = f"{collection_path}/{collection.COLLECTION}" if collection_path else collection.COLLECTION
+    updated = {**json.loads(target.read(path)), **changes}
+    problems = collection.metadata_problems(updated)
+    if problems:
+        raise HTTPException(422, problems)
+    text = json.dumps(updated, indent=2, ensure_ascii=False) + "\n"
+    if len(text.encode()) > collection.METADATA_LIMIT:
+        raise HTTPException(413, f"{collection.COLLECTION} would exceed {collection.METADATA_LIMIT} bytes")
+    target.write_text(path, text)
+    index.upsert(handle, source, collection_path, updated)
+    return updated
 
 
 def _write_routes(app: FastAPI, wiring: Wiring) -> None:
-    @app.put("/api/collection/{source}")
-    def edit(source: str, collection_path: str, request: Request, changes: Annotated[dict, Body()],
-             _: str = Depends(wiring.need("editor")), handle=Depends(wiring.connection)):
-        _same_origin(request)
-        unknown = sorted(set(changes) - set(EDITABLE))
-        if unknown:
-            raise HTTPException(422, f"not editable: {unknown}")
-        target = _source_of(wiring.by_name, source)
-        if index.get(handle, source, collection_path) is None:
-            raise HTTPException(404, "not an indexed collection")
-        path = f"{collection_path}/{collection.COLLECTION}" if collection_path else collection.COLLECTION
-        updated = {**json.loads(target.read(path)), **changes}
-        problems = collection.metadata_problems(updated)
-        if problems:
-            raise HTTPException(422, problems)
-        text = json.dumps(updated, indent=2, ensure_ascii=False) + "\n"
-        if len(text.encode()) > collection.METADATA_LIMIT:
-            raise HTTPException(413, f"{collection.COLLECTION} would exceed {collection.METADATA_LIMIT} bytes")
-        target.write_text(path, text)
-        index.upsert(handle, source, collection_path, updated)
-        return updated
+    @app.put("/api/collection/{source}", dependencies=OWN_SITE)
+    async def edit(source: str, collection_path: str, request: Request,
+                   _: str = Depends(wiring.need("editor")), handle=Depends(wiring.connection)):
+        try:
+            changes = json.loads(await request.body())
+        except (ValueError, RecursionError) as error:
+            raise HTTPException(400, "the body is no JSON") from error
+        if not isinstance(changes, dict):
+            raise HTTPException(422, "the body must be a JSON object")
+        return await run_in_threadpool(_apply_edit, wiring, handle, source, collection_path, changes)
 
-    @app.post("/api/reindex")
-    def reindex(request: Request, _: str = Depends(wiring.need("administrator"))):
-        _same_origin(request)
-        return {"collections": index.build(wiring.db, wiring.by_name.values())}
+    @app.post("/api/reindex", dependencies=OWN_SITE)
+    def reindex(_: str = Depends(wiring.need("administrator"))):
+        try:
+            return {"collections": index.build(wiring.db, wiring.by_name.values())}
+        except index.BuildRunning as error:
+            raise HTTPException(409, str(error)) from error
 
 
 def create_app(config: Path, db: Path, groups_header: str | None, groups: dict[str, str],
                proxy: tuple[str, str] | None) -> FastAPI:
     """Args:
         config: sources TOML (see sources.load).
-        db: SQLite index file; built at start when missing.
+        db: SQLite index file. At start, rows of sources no longer configured or configured at another origin are
+            dropped, then the index is rebuilt from the sources in the thread app.state.indexing.
         groups_header: behind oauth2-proxy, the request header carrying the comma-separated groups (Infinito.Nexus:
             X-Forwarded-Groups). None: no oauth2, every request is administrator, so the caller must bind to loopback.
         groups: role name to group path; required for every role when groups_header is set.
@@ -210,15 +254,22 @@ def create_app(config: Path, db: Path, groups_header: str | None, groups: dict[s
     """
     _check_groups(groups_header, groups, proxy)
     by_name = {source.name: source for source in sources.load(config)}
-    if not db.exists():
-        index.build(db, by_name.values())
+    connection = index.connect(db)
+    try:
+        index.reconcile(connection, by_name.values())
+    finally:
+        connection.close()
+    indexing = threading.Thread(target=index.build, args=(db, list(by_name.values()), True), daemon=True)
+    indexing.start()
     app = FastAPI(title="Media Library", docs_url=None, redoc_url=None, openapi_url=None,
                   max_body_size=collection.METADATA_LIMIT)
+    app.state.indexing = indexing
     if groups_header is None:
         # Every caller is administrator here, so a DNS-rebinding page must not reach the app under a foreign host name.
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=LOOPBACK_HOSTS)
     app.mount("/static", StaticFiles(directory=str(files("media_library").joinpath("static"))), name="static")
-    wiring = Wiring(db, by_name, _guard(groups_header, groups, proxy), _connector(db))
+    wiring = Wiring(db, by_name, _guard(groups_header, groups, proxy), _connector(db, None),
+                    _connector(db, QUERY_SECONDS))
     _read_routes(app, files("media_library").joinpath("page.html"), groups_header is not None, wiring)
     _file_route(app, wiring)
     _write_routes(app, wiring)

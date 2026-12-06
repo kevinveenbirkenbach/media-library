@@ -1,24 +1,42 @@
 import http.client
 import json
+import re
 import sqlite3
 import sys
+import threading
+import time
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
-from media_library.collection import metadata_problems
+from media_library.collection import PROBLEM_CHARS, metadata_problems
 from media_library.sources import Source
 
 KINDS = ("images", "videos", "audio", "models", "textures")
 SOURCE_BYTES = 64 << 20
+SOURCE_SECONDS = 900
 SEARCH_BYTES = 16 << 20
 FACET_LIMIT = 1000
+QUERY_TOKENS = 16
+LOG_LIMIT = 100
+PROGRESS_OPCODES = 10_000
+TOKEN = re.compile(r"[^\W_]+")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS collections (
     id INTEGER PRIMARY KEY, source TEXT NOT NULL, path TEXT NOT NULL, kind TEXT, subject TEXT,
     title TEXT, rights TEXT, date TEXT, data TEXT NOT NULL, UNIQUE (source, path));
+CREATE INDEX IF NOT EXISTS collections_order ON collections (date DESC, source, path);
+CREATE TABLE IF NOT EXISTS tags (collection INTEGER NOT NULL, value TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS tags_value ON tags (value, collection);
+CREATE INDEX IF NOT EXISTS tags_collection ON tags (collection);
+CREATE TABLE IF NOT EXISTS origins (source TEXT PRIMARY KEY, origin TEXT NOT NULL);
 CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(title, creator, description, subject, tags, rights, files);
 """
+_BUILDING = threading.Lock()
+
+
+class BuildRunning(Exception):
+    pass
 
 
 def _layout(path: str) -> tuple[str | None, str | None]:
@@ -28,62 +46,100 @@ def _layout(path: str) -> tuple[str | None, str | None]:
     return None, None
 
 
-def connect(db: Path) -> sqlite3.Connection:
+def connect(db: Path, seconds: float | None = None) -> sqlite3.Connection:
+    """Args:
+        db: SQLite file, created with the schema when missing.
+        seconds: every statement on the connection is interrupted (sqlite3.OperationalError) once this many seconds
+            have passed since it was opened; None sets no deadline.
+    """
     connection = sqlite3.connect(db, check_same_thread=False)
     connection.row_factory = sqlite3.Row
     connection.executescript(SCHEMA)
+    if seconds is not None:
+        deadline = time.monotonic() + seconds
+        connection.set_progress_handler(lambda: time.monotonic() > deadline, PROGRESS_OPCODES)
     return connection
 
 
-def build(db: Path, sources: Iterable[Source]) -> int:
+def build(db: Path, sources: Iterable[Source], wait: bool = False) -> int:
     """Args:
         db: SQLite file, replaced in full.
         sources: the configured sources.
+        wait: wait for a running build instead of raising BuildRunning.
 
     Returns:
         The number of indexed collections; a collection.json that cannot be read, is no JSON object, is not UTF-8
-        or fails the schema is skipped with a line on stderr. A source whose listing fails keeps its previous rows,
-        and rows of sources no longer configured are dropped.
+        or fails the schema is skipped with a line on stderr (the first LOG_LIMIT per source). A source whose
+        listing fails, takes longer than SOURCE_SECONDS or holds more than SOURCE_BYTES keeps its previous rows,
+        and rows of sources no longer configured, or configured at another origin, are dropped.
     """
-    connection = connect(db)
-    names = []
-    for source in sources:
-        names.append(source.name)
+    if not _BUILDING.acquire(blocking=wait):
+        raise BuildRunning("an index build is already running")
+    try:
+        configured = list(sources)
+        connection = connect(db)
         try:
-            found = list(_checked(source))
-        except (OSError, ValueError, http.client.HTTPException) as error:
-            print(f"kept the previous rows of {source.name}: {error}", file=sys.stderr)
-            continue
-        with connection:
-            _drop(connection, source.name)
-            for path, text in found:
-                _insert(connection, source.name, path, json.loads(text))
+            reconcile(connection, configured)
+            for source in configured:
+                _refresh(connection, source)
+            return connection.execute("SELECT count(*) FROM collections").fetchone()[0]
+        finally:
+            connection.close()
+    finally:
+        _BUILDING.release()
+
+
+def reconcile(connection: sqlite3.Connection, sources: Iterable[Source]) -> None:
+    current = {source.name: source.origin for source in sources}
+    stored = {row[0]: row[1] for row in connection.execute("SELECT source, origin FROM origins")}
     with connection:
-        for (stale,) in connection.execute("SELECT DISTINCT source FROM collections").fetchall():
-            if stale not in names:
-                _drop(connection, stale)
-    count = connection.execute("SELECT count(*) FROM collections").fetchone()[0]
-    connection.close()
-    return count
+        for (name,) in connection.execute("SELECT DISTINCT source FROM collections").fetchall():
+            if name not in current or stored.get(name) != current[name]:
+                _drop(connection, name)
+        for name in stored:
+            if name not in current:
+                connection.execute("DELETE FROM origins WHERE source = ?", (name,))
+
+
+def _refresh(connection: sqlite3.Connection, source: Source) -> None:
+    try:
+        found = list(_checked(source))
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        print(f"kept the previous rows of {source.name}: {error}", file=sys.stderr)
+        return
+    with connection:
+        _drop(connection, source.name)
+        connection.execute("INSERT INTO origins (source, origin) VALUES (?, ?)", (source.name, source.origin))
+        for path, text in found:
+            _insert(connection, source.name, path, json.loads(text))
 
 
 def _checked(source: Source) -> Iterator[tuple[str, str]]:
-    total = 0
+    total, skipped = 0, 0
+    deadline = time.monotonic() + SOURCE_SECONDS
     for path, data in source.collections():
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"listing source {source.name!r} took longer than {SOURCE_SECONDS} s")
         problems = _problems(path, data)
         if problems:
-            print(f"skipped {source.name}:/{path!r}: {'; '.join(problems)}", file=sys.stderr)
+            skipped += 1
+            if skipped <= LOG_LIMIT:
+                print(f"skipped {source.name}:/{path[:PROBLEM_CHARS]!r}: {'; '.join(problems)}", file=sys.stderr)
             continue
         text = json.dumps(data, ensure_ascii=False)
-        total += len(text)
+        total += len(text.encode())
         if total > SOURCE_BYTES:
-            raise ValueError(f"source {source.name!r} holds more than {SOURCE_BYTES} characters of metadata")
+            raise ValueError(f"source {source.name!r} holds more than {SOURCE_BYTES} bytes of metadata")
         yield path, text
+    if skipped > LOG_LIMIT:
+        print(f"skipped {skipped - LOG_LIMIT} more collections of {source.name}", file=sys.stderr)
 
 
 def _drop(connection: sqlite3.Connection, source: str) -> None:
     connection.execute("DELETE FROM search WHERE rowid IN (SELECT id FROM collections WHERE source = ?)", (source,))
+    connection.execute("DELETE FROM tags WHERE collection IN (SELECT id FROM collections WHERE source = ?)", (source,))
     connection.execute("DELETE FROM collections WHERE source = ?", (source,))
+    connection.execute("DELETE FROM origins WHERE source = ?", (source,))
 
 
 def _problems(path: str, data: dict | None) -> list[str]:
@@ -112,6 +168,8 @@ def _insert(connection: sqlite3.Connection, source: str, path: str, data: dict) 
          " ".join(data.get("tags", [])), data.get("rights", ""),
          " ".join(item["path"] for item in data.get("items", []))),
     )
+    connection.executemany("INSERT INTO tags (collection, value) VALUES (?, ?)",
+                           [(row, tag) for tag in dict.fromkeys(data.get("tags", []))])
 
 
 def upsert(connection: sqlite3.Connection, source: str, path: str, data: dict) -> None:
@@ -119,6 +177,7 @@ def upsert(connection: sqlite3.Connection, source: str, path: str, data: dict) -
         old = connection.execute("SELECT id FROM collections WHERE source = ? AND path = ?", (source, path)).fetchone()
         if old:
             connection.execute("DELETE FROM search WHERE rowid = ?", (old["id"],))
+            connection.execute("DELETE FROM tags WHERE collection = ?", (old["id"],))
             connection.execute("DELETE FROM collections WHERE id = ?", (old["id"],))
         _insert(connection, source, path, data)
 
@@ -135,12 +194,19 @@ def facets(connection: sqlite3.Connection) -> dict[str, list[str]]:
         "kind": distinct("SELECT DISTINCT kind FROM collections ORDER BY 1"),
         "subject": distinct("SELECT DISTINCT subject FROM collections ORDER BY 1"),
         "rights": distinct("SELECT DISTINCT rights FROM collections ORDER BY 1"),
-        "tag": distinct("SELECT DISTINCT t.value FROM collections, json_each(collections.data, '$.tags') t ORDER BY 1"),
+        "tag": distinct("SELECT DISTINCT value FROM tags ORDER BY 1"),
     }
 
 
 def _match(query: str) -> str:
-    return " ".join('"' + term.replace('"', '""') + '"' for term in query.split())
+    """Returns:
+        One FTS5 phrase per whitespace-separated term, made of the term's letter and digit runs; empty when no term
+        has any. Raises ValueError above QUERY_TOKENS runs.
+    """
+    phrases = [phrase for phrase in dict.fromkeys(" ".join(TOKEN.findall(term)) for term in query.split()) if phrase]
+    if sum(len(phrase.split()) for phrase in phrases) > QUERY_TOKENS:
+        raise ValueError(f"the query has more than {QUERY_TOKENS} words")
+    return " ".join(f'"{phrase}"' for phrase in phrases)
 
 
 @dataclass(frozen=True)
@@ -160,6 +226,43 @@ class Filters:
     limit: int | None = None
 
 
+def _ids(connection: sqlite3.Connection, filters: Filters) -> list[int]:
+    sql = "SELECT c.id FROM collections c"
+    where, args = [], []
+    if filters.query.strip():
+        match = _match(filters.query)
+        if not match:
+            return []
+        sql += " JOIN search ON search.rowid = c.id"
+        where.append("search MATCH ?")
+        args.append(match)
+    for column, value in (("kind", filters.kind), ("subject", filters.subject), ("rights", filters.rights)):
+        if value is not None:
+            where.append(f"c.{column} = ?")
+            args.append(value)
+    if filters.tag is not None:
+        where.append("c.id IN (SELECT collection FROM tags WHERE value = ?)")
+        args.append(filters.tag)
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY c.date DESC, c.source, c.path"
+    if filters.limit is not None:
+        sql += " LIMIT ?"
+        args.append(filters.limit)
+    return [row[0] for row in connection.execute(sql, args)]
+
+
+def _rows(connection: sqlite3.Connection, filters: Filters) -> Iterator[tuple[str, dict]]:
+    size = 0
+    for number, row_id in enumerate(_ids(connection, filters)):
+        row = connection.execute("SELECT * FROM collections WHERE id = ?", (row_id,)).fetchone()
+        size += len(row["data"])
+        if number and size > SEARCH_BYTES:
+            return
+        yield row["data"], {"store": row["source"], "path": row["path"], "kind": row["kind"],
+                            "layout_subject": row["subject"]}
+
+
 def search(connection: sqlite3.Connection, filters: Filters) -> list[dict]:
     """Args:
         connection: from connect().
@@ -168,32 +271,17 @@ def search(connection: sqlite3.Connection, filters: Filters) -> list[dict]:
     Returns:
         One dict per collection: the collection.json fields plus store (the configured source's name), path,
         kind and layout_subject (the folder layout's subject); rows stop before their stored data exceeds
-        SEARCH_BYTES, the first row always comes.
+        SEARCH_BYTES, the first row always comes. Raises ValueError for a query above QUERY_TOKENS words.
     """
-    sql = "SELECT c.* FROM collections c"
-    where, args = [], []
-    if filters.query.strip():
-        sql += " JOIN search ON search.rowid = c.id"
-        where.append("search MATCH ?")
-        args.append(_match(filters.query))
-    for column, value in (("kind", filters.kind), ("subject", filters.subject), ("rights", filters.rights)):
-        if value is not None:
-            where.append(f"c.{column} = ?")
-            args.append(value)
-    if filters.tag is not None:
-        where.append("EXISTS (SELECT 1 FROM json_each(c.data, '$.tags') WHERE value = ?)")
-        args.append(filters.tag)
-    if where:
-        sql += " WHERE " + " AND ".join(where)
-    sql += " ORDER BY c.date DESC, c.source, c.path"
-    if filters.limit is not None:
-        sql += " LIMIT ?"
-        args.append(filters.limit)
-    found, size = [], 0
-    for row in connection.execute(sql, args):
-        size += len(row["data"])
-        if found and size > SEARCH_BYTES:
-            break
-        found.append({**json.loads(row["data"]), "store": row["source"], "path": row["path"], "kind": row["kind"],
-                      "layout_subject": row["subject"]})
-    return found
+    return [{**json.loads(data), **extra} for data, extra in _rows(connection, filters)]
+
+
+def search_json(connection: sqlite3.Connection, filters: Filters) -> str:
+    """Returns:
+        The rows of search() as one JSON array, built from the stored text without parsing it.
+    """
+    rows = []
+    for data, extra in _rows(connection, filters):
+        tail = json.dumps(extra, ensure_ascii=False)[1:]
+        rows.append(data[:-1] + (tail if data == "{}" else "," + tail))
+    return "[" + ",".join(rows) + "]"

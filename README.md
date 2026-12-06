@@ -34,7 +34,7 @@ Search, filters, previews and metadata editing. Settings:
 | Variable | Meaning |
 | --- | --- |
 | `ML_CONFIG` | sources TOML |
-| `ML_DB` | SQLite index, built at start when missing |
+| `ML_DB` | SQLite index, rebuilt in the background at every start |
 | `ML_OAUTH2` | `true` behind oauth2-proxy, else `false` |
 | `ML_GROUPS_HEADER` | request header carrying the groups when `ML_OAUTH2=true` (Infinito.Nexus: `X-Forwarded-Groups`) |
 | `ML_GROUP_VIEWER`, `ML_GROUP_EDITOR`, `ML_GROUP_ADMINISTRATOR` | group paths matched against `X-Forwarded-Groups` when `ML_OAUTH2=true` |
@@ -44,8 +44,9 @@ Roles: `viewer` searches and previews, `editor` also edits metadata, `administra
 OAuth2 every request is `administrator`, so `media-library serve` refuses any non-loopback address and the app answers
 only requests for the host names `localhost` and `127.0.0.1`.
 
-Raster images, video and audio open in the browser; every other file, SVG included, is served as a download. Edits
-and reindexing are refused (403) when the browser marks the request as coming from another site (`Sec-Fetch-Site`).
+Raster images, video and audio open in the browser; every other file, SVG included, is served as a download. Every
+`/api` request is refused (403) when the browser marks it as coming from another site (`Sec-Fetch-Site`), and files
+carry `Cross-Origin-Resource-Policy: same-origin`.
 
 ### Local with Docker Compose
 
