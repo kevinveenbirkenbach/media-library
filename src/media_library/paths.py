@@ -9,7 +9,7 @@ WRITE = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
 
 def safe(path: str) -> str:
     parts = PurePosixPath(path).parts
-    if not parts or path.startswith("/") or ".." in parts:
+    if not parts or path.startswith("/") or ".." in parts or "\\" in path:
         raise ValueError(f"path {path!r} leaves the source")
     return PurePosixPath(*parts).as_posix()
 
@@ -18,11 +18,11 @@ def open_beneath(root: Path, path: str, flags: int) -> int:
     """Args:
         root: trusted directory; it may itself be reached through a symbolic link.
         path: relative path below root, checked by safe().
-        flags: READ or WRITE; WRITE also creates missing folders.
+        flags: READ or WRITE; WRITE also creates missing folders and refuses a file with more than one hard link.
 
     Returns:
         A descriptor of a regular file below root, opened component by component without following any symbolic
-        link. Raises OSError for a link, a non-regular file or a missing component.
+        link. Raises OSError for a link, a non-regular file, a hard-linked write target or a missing component.
     """
     *folders, name = safe(path).split("/")
     directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
@@ -34,12 +34,15 @@ def open_beneath(root: Path, path: str, flags: int) -> int:
             child = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
             os.close(directory)
             directory = child
-        handle = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o644, dir_fd=directory)
+        handle = os.open(name, flags & ~os.O_TRUNC | os.O_NOFOLLOW | os.O_NONBLOCK, 0o644, dir_fd=directory)
     finally:
         os.close(directory)
-    if not stat.S_ISREG(os.fstat(handle).st_mode):
+    status = os.fstat(handle)
+    if not stat.S_ISREG(status.st_mode) or (flags & os.O_WRONLY and status.st_nlink > 1):
         os.close(handle)
-        raise OSError(f"{path!r} is not a regular file")
+        raise OSError(f"{path!r} is not a regular file with a single link")
+    if flags & os.O_TRUNC:
+        os.ftruncate(handle, 0)
     return handle
 
 

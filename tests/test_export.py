@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from media_library import cli, collection, export
@@ -72,6 +74,31 @@ def test_export_never_writes_through_a_linked_folder(movie, tmp_path, link, targ
     with pytest.raises(OSError):
         run(movie, tmp_path)
     assert sorted((tmp_path / target).rglob("*")) == before
+
+
+def test_export_never_reads_through_a_link_leaving_the_movie(movie, tmp_path):
+    (tmp_path / "outside-secret").write_bytes(b"secret")
+    (movie / "films/teaser-v8/work/poses/dl/list-1/02.png").symlink_to(tmp_path / "outside-secret")
+    with pytest.raises(ValueError, match="resolve outside"):
+        run(movie, tmp_path)
+    assert not any(path.read_bytes() == b"secret" for path in (tmp_path / "lib").rglob("*") if path.is_file())
+
+
+@pytest.mark.parametrize("entry", ["../outside", "/abs/outside", "films\\..\\..\\outside"])
+def test_export_refuses_inputs_outside_the_movie(movie, tmp_path, entry):
+    (tmp_path / "mapping.toml").write_text(MAPPING.replace('"films/teaser-v8/work/poses/dl"', json.dumps(entry)))
+    with pytest.raises(ValueError, match="leaves the source"):
+        run(movie, tmp_path)
+
+
+def test_export_follows_a_dvc_cache_link_inside_the_movie(movie, tmp_path):
+    blend = movie / "films/assets/avatar/model/beaver.blend"
+    cache = movie / ".dvc/cache/files/md5/ab/cdef"
+    cache.parent.mkdir(parents=True)
+    blend.rename(cache)
+    blend.symlink_to(cache)
+    run(movie, tmp_path)
+    assert (tmp_path / "lib/models/beavers/2026-11-29_beaver-avatar/beaver.blend").read_bytes() == b"blend"
 
 
 def test_export_writes_valid_collections_and_second_run_changes_nothing(movie, tmp_path):

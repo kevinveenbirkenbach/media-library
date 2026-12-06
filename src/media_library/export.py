@@ -6,7 +6,7 @@ import tomllib
 from pathlib import Path, PurePosixPath
 
 from media_library import collection
-from media_library.paths import WRITE, open_beneath
+from media_library.paths import WRITE, open_beneath, safe
 
 SOURCE_ID = re.compile(r"^\| ([A-Z][0-9]{2,}) \|", re.MULTILINE)
 MAPPING_KEYS = frozenset({"path", "from", "ids"})
@@ -17,12 +17,22 @@ def source_ids(sources_md: Path) -> set[str]:
 
 
 def _files(base: Path, entry: str) -> list[tuple[Path, str]]:
-    path = base / entry
+    """Returns:
+        (resolved file, name below the entry) per input file; a file that resolves outside base raises ValueError.
+    """
+    path = base / safe(entry)
     if path.is_dir():
-        return [(file, file.relative_to(path).as_posix()) for file in sorted(path.rglob("*")) if file.is_file()]
-    if path.is_file():
-        return [(path, path.name)]
-    raise FileNotFoundError(f"{entry}: not in {base} (run dvc pull first)")
+        pairs = [(file, file.relative_to(path).as_posix()) for file in sorted(path.rglob("*")) if file.is_file()]
+    elif path.is_file():
+        pairs = [(path, path.name)]
+    else:
+        raise FileNotFoundError(f"{entry}: not in {base} (run dvc pull first)")
+    root = base.resolve()
+    resolved = [(file.resolve(), name) for file, name in pairs]
+    outside = sorted(str(file) for file, _ in resolved if not file.is_relative_to(root))
+    if outside:
+        raise ValueError(f"{entry}: inputs resolve outside {base}: {outside}")
+    return resolved
 
 
 def _copy(source: Path, library: Path, relative: str) -> bool:

@@ -1,10 +1,12 @@
 import json
+import threading
+import time
 
 import pytest
 from fastapi.testclient import TestClient
 
 from media_library import app as app_module
-from media_library import cli, collection, rbac
+from media_library import cli, collection, rbac, sources
 
 GROUPS = {"viewer": "/roles/web-app-cst-media-library/viewer",
           "editor": "/roles/web-app-cst-media-library/editor",
@@ -124,6 +126,9 @@ def test_file_route_shows_only_raster_images_video_and_audio_inline(setup, item,
     ("Audio/FLAC; x=y", "audio/flac"),
     ("IMAGE/SVG+XML", "application/octet-stream"),
     ("text/html", "application/octet-stream"),
+    ("image/x+xml", "application/octet-stream"),
+    ("video/x+xml", "application/octet-stream"),
+    ("audio/x-unknown", "application/octet-stream"),
     ("image/png\r\nSet-Cookie: x", "application/octet-stream"),
 ])
 def test_stored_media_types_are_normalised_before_they_are_served(media_type, served):
@@ -297,6 +302,32 @@ def test_from_env_requires_the_proxy_secret(setup, monkeypatch):
         app_module.from_env()
 
 
-def test_page_is_served(setup):
+def test_page_is_served_and_cannot_be_framed(setup):
     response = client(setup, oauth2=True).get("/", headers=as_group("viewer"))
     assert (response.status_code, response.headers["content-type"]) == (200, "text/html; charset=utf-8")
+    assert response.headers["content-security-policy"] == "frame-ancestors 'none'"
+
+
+def test_a_slow_source_during_an_edit_never_blocks_other_requests(setup, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    original = sources.LocalSource.read
+
+    def slow(self, path):
+        entered.set()
+        release.wait(10)
+        return original(self, path)
+
+    monkeypatch.setattr(sources.LocalSource, "read", slow)
+    with client(setup, oauth2=True) as web:
+        editing = threading.Thread(target=web.put, args=("/api/collection/local",),
+                                   kwargs={"params": {"collection_path": PATH}, "json": {"title": "Slow"},
+                                           "headers": as_group("editor")})
+        editing.start()
+        try:
+            assert entered.wait(10)
+            started = time.monotonic()
+            assert web.get("/api/me", headers=as_group("viewer")).status_code == 200
+            assert time.monotonic() - started < 5
+        finally:
+            release.set()
+            editing.join()

@@ -130,11 +130,33 @@ class Listing:
         return self.body[:size]
 
 
-def test_webdav_listing_drops_hrefs_that_leave_the_share(monkeypatch):
-    hrefs = ["/dav/", "/dav/images/", "/dav/../outside/", "/dav/images/../../outside/", "/other/"]
-    body = ('<d:multistatus xmlns:d="DAV:">' + "".join(
+def multistatus(hrefs):
+    return ('<d:multistatus xmlns:d="DAV:">' + "".join(
         f"<d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype>"
         "</d:prop></d:propstat></d:response>" for href in hrefs) + "</d:multistatus>").encode()
+
+
+def test_webdav_crawl_lists_every_folder_once(monkeypatch):
+    listings = {"": ["/dav/", "/dav/a/", "/dav/a/."],
+                "a/": ["/dav/a/", "/dav/a/.", "/dav/a/./", "/dav/a/./b/", "/dav/a/b/", "/dav/", "/dav/a/b/c/"],
+                "a/b/": ["/dav/a/b/"]}
+    calls = []
+
+    def answer(_method, folder, **_kwargs):
+        calls.append(folder)
+        if len(calls) > 10:
+            raise RuntimeError("the crawl does not end")
+        return Listing(multistatus(listings[folder]))
+
+    source = sources.WebDavSource("cloud", "https://cloud.example.org/dav/", TOKEN, PASSWORD)
+    monkeypatch.setattr(source, "_request", answer)
+    assert list(source.collections()) == []
+    assert sorted(calls) == ["", "a/", "a/b/"]
+
+
+def test_webdav_listing_drops_hrefs_that_leave_the_share(monkeypatch):
+    hrefs = ["/dav/", "/dav/images/", "/dav/../outside/", "/dav/images/../../outside/", "/other/", "/dav/a\\..\\x/"]
+    body = multistatus(hrefs)
     source = sources.WebDavSource("cloud", "https://cloud.example.org/dav/", TOKEN, PASSWORD)
     monkeypatch.setattr(source, "_request", lambda *_args, **_kwargs: Listing(body))
     assert list(source._listing("")) == [("images", True)]

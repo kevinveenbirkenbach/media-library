@@ -158,19 +158,26 @@ class WebDavSource:
         )
         return _OPENER.open(outgoing, timeout=60)
 
-    def _listing(self, folder: str) -> Iterator[tuple[str, bool]]:
+    def _listing(self, folder: str) -> set[tuple[str, bool]]:
+        """Returns:
+            The normalised direct children of folder as (path, is_folder); any other href is dropped.
+        """
         with self._request("PROPFIND", folder, headers={"Depth": "1"}) as response:
             tree = defusedxml.ElementTree.fromstring(_capped(response, METADATA_LIMIT))
         base = urllib.parse.urlparse(self.url).path.rstrip("/") + "/"
+        parent = PurePosixPath(folder).as_posix()
+        children = set()
         for entry in tree.iter(f"{DAV}response"):
             href = urllib.parse.unquote(urllib.parse.urlparse(entry.findtext(f"{DAV}href")).path)
-            relative = href[len(base):].strip("/") if href.startswith(base) else None
-            if relative is None or relative == folder.strip("/") or not relative.startswith(folder):
+            if not href.startswith(base):
                 continue
             try:
-                yield safe(relative), entry.find(f".//{DAV}collection") is not None
+                path = safe(href[len(base):].strip("/"))
             except ValueError:
                 continue
+            if PurePosixPath(path).parent.as_posix() == parent:
+                children.add((path, entry.find(f".//{DAV}collection") is not None))
+        return children
 
     def collections(self) -> Iterator[tuple[str, dict | None]]:
         pending = [""]

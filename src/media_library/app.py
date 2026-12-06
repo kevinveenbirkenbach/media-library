@@ -1,15 +1,15 @@
 import hmac
 import json
 import os
-import re
 import sqlite3
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from importlib.resources import files
 from importlib.resources.abc import Traversable
 from pathlib import Path
+from typing import Annotated
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Body, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -19,7 +19,12 @@ from media_library import collection, index, rbac, sources
 EDITABLE = ("title", "creator", "date", "description", "subject", "tags", "rights")
 # The media type comes from whoever wrote the share, so an HTML or SVG asset must not run script on the app's origin.
 UNTRUSTED_FILE = {"Content-Security-Policy": "sandbox", "X-Content-Type-Options": "nosniff"}
-INLINE = re.compile(r"(image/(?!svg\+xml$)|video/|audio/)[a-z0-9.+-]+")
+INLINE = frozenset({
+    "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "image/bmp",
+    "video/mp4", "video/webm", "video/ogg", "video/quicktime",
+    "audio/mpeg", "audio/ogg", "audio/wav", "audio/x-wav", "audio/flac", "audio/mp4", "audio/webm", "audio/aac",
+})
+PAGE_HEADERS = {"Content-Security-Policy": "frame-ancestors 'none'"}
 WRITE_SITES = (None, "same-origin", "none")
 LOOPBACK_HOSTS = ["localhost", "127.0.0.1"]
 
@@ -111,7 +116,7 @@ def _read_routes(app: FastAPI, static: Traversable, oauth2: bool, wiring: Wiring
 
     @app.get("/", response_class=HTMLResponse)
     def page(_: str = Depends(need("viewer"))):
-        return static.joinpath("index.html").read_text()
+        return HTMLResponse(static.joinpath("index.html").read_text(), headers=PAGE_HEADERS)
 
     @app.get("/api/me")
     def me(current: str = Depends(need("viewer"))):
@@ -147,7 +152,7 @@ def _file_route(app: FastAPI, wiring: Wiring) -> None:
 
 def _file_headers(media_type: str) -> tuple[str, dict[str, str]]:
     essence = media_type.split(";")[0].strip().lower()
-    if INLINE.fullmatch(essence):
+    if essence in INLINE:
         return essence, UNTRUSTED_FILE
     return "application/octet-stream", {**UNTRUSTED_FILE, "Content-Disposition": "attachment"}
 
@@ -159,12 +164,9 @@ def _same_origin(request: Request) -> None:
 
 def _write_routes(app: FastAPI, wiring: Wiring) -> None:
     @app.put("/api/collection/{source}")
-    async def edit(source: str, collection_path: str, request: Request, _: str = Depends(wiring.need("editor")),
-                   handle=Depends(wiring.connection)):
+    def edit(source: str, collection_path: str, request: Request, changes: Annotated[dict, Body()],
+             _: str = Depends(wiring.need("editor")), handle=Depends(wiring.connection)):
         _same_origin(request)
-        changes = await request.json()
-        if not isinstance(changes, dict):
-            raise HTTPException(422, "body must be a JSON object")
         unknown = sorted(set(changes) - set(EDITABLE))
         if unknown:
             raise HTTPException(422, f"not editable: {unknown}")

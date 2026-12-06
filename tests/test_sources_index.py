@@ -77,7 +77,18 @@ def test_cli_index_and_search(library, capsys):
     assert json.loads(lines[1])["path"] == "images/beavers/2026-12-03_lake-dawn"
 
 
-@pytest.mark.parametrize("path", ["../x", "/etc/passwd", "a/../../x", ""])
+def test_local_source_never_writes_through_a_hard_link(tmp_path):
+    root = tmp_path / "lib"
+    root.mkdir()
+    (tmp_path / "secret.txt").write_text("no")
+    os.link(tmp_path / "secret.txt", root / "linked.txt")
+    source = sources.LocalSource("local", root)
+    with pytest.raises(OSError):
+        source.write_text("linked.txt", "overwritten")
+    assert (tmp_path / "secret.txt").read_text() == "no"
+
+
+@pytest.mark.parametrize("path", ["../x", "/etc/passwd", "a/../../x", "", "a\\..\\..\\x"])
 def test_local_source_refuses_escaping_paths(tmp_path, path):
     with pytest.raises(ValueError, match="leaves the source"):
         sources.LocalSource("local", tmp_path).read(path)
