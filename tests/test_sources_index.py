@@ -83,6 +83,20 @@ def test_a_failing_source_keeps_its_rows_and_a_removed_source_loses_them(library
     assert index.build(db, []) == 0
 
 
+def test_a_source_above_the_metadata_budget_keeps_its_rows(library, monkeypatch):
+    _, config, db = library
+    monkeypatch.setattr(index, "SOURCE_BYTES", 10)
+    assert index.build(db, sources.load(config)) == 2
+
+
+def test_search_and_facets_stay_within_their_budgets(library, monkeypatch):
+    connection = library[0]
+    monkeypatch.setattr(index, "SEARCH_BYTES", 1)
+    monkeypatch.setattr(index, "FACET_LIMIT", 1)
+    assert len(index.search(connection, index.Filters())) == 1
+    assert len(index.facets(connection)["tag"]) == 1
+
+
 def test_cli_index_and_search(library, capsys):
     _, config, db = library
     assert cli.main(["index", "--config", str(config), "--db", str(db)]) == 0

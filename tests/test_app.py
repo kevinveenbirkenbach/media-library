@@ -160,6 +160,14 @@ def test_edit_larger_than_the_read_cap_is_refused(setup, monkeypatch):
     assert (folder / "collection.json").read_text() == before
 
 
+def test_body_above_the_cap_is_refused_before_it_is_parsed(setup, monkeypatch):
+    monkeypatch.setattr(collection, "METADATA_LIMIT", 1000)
+    response = client(setup, oauth2=True).put("/api/collection/local", params={"collection_path": PATH},
+                                              content=b'{"a":[' + b"[]," * 1000 + b"[]]}",
+                                              headers={"content-type": "application/json"})
+    assert response.status_code == 413
+
+
 def test_edit_with_a_lone_surrogate_is_refused(setup):
     web = client(setup, oauth2=True)
     _, _, folder = setup

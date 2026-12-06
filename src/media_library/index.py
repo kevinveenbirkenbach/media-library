@@ -10,6 +10,9 @@ from media_library.collection import metadata_problems
 from media_library.sources import Source
 
 KINDS = ("images", "videos", "audio", "models", "textures")
+SOURCE_BYTES = 64 << 20
+SEARCH_BYTES = 16 << 20
+FACET_LIMIT = 1000
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS collections (
     id INTEGER PRIMARY KEY, source TEXT NOT NULL, path TEXT NOT NULL, kind TEXT, subject TEXT,
@@ -65,12 +68,17 @@ def build(db: Path, sources: Iterable[Source]) -> int:
 
 
 def _checked(source: Source) -> Iterator[tuple[str, str]]:
+    total = 0
     for path, data in source.collections():
         problems = _problems(path, data)
         if problems:
             print(f"skipped {source.name}:/{path!r}: {'; '.join(problems)}", file=sys.stderr)
             continue
-        yield path, json.dumps(data)
+        text = json.dumps(data, ensure_ascii=False)
+        total += len(text)
+        if total > SOURCE_BYTES:
+            raise ValueError(f"source {source.name!r} holds more than {SOURCE_BYTES} characters of metadata")
+        yield path, text
 
 
 def _drop(connection: sqlite3.Connection, source: str) -> None:
@@ -93,7 +101,8 @@ def _insert(connection: sqlite3.Connection, source: str, path: str, data: dict) 
     row = connection.execute(
         "INSERT INTO collections (source, path, kind, subject, title, rights, date, data)"
         " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (source, path, kind, subject, data.get("title"), data.get("rights"), data.get("date"), json.dumps(data)),
+        (source, path, kind, subject, data.get("title"), data.get("rights"), data.get("date"),
+         json.dumps(data, ensure_ascii=False)),
     ).lastrowid
     connection.execute(
         "INSERT INTO search (rowid, title, creator, description, subject, tags, rights, files)"
@@ -121,7 +130,7 @@ def get(connection: sqlite3.Connection, source: str, path: str) -> dict | None:
 
 def facets(connection: sqlite3.Connection) -> dict[str, list[str]]:
     def distinct(sql: str) -> list[str]:
-        return [row[0] for row in connection.execute(sql) if row[0]]
+        return [row[0] for row in connection.execute(sql + " LIMIT ?", (FACET_LIMIT,)) if row[0]]
     return {
         "kind": distinct("SELECT DISTINCT kind FROM collections ORDER BY 1"),
         "subject": distinct("SELECT DISTINCT subject FROM collections ORDER BY 1"),
@@ -158,7 +167,8 @@ def search(connection: sqlite3.Connection, filters: Filters) -> list[dict]:
 
     Returns:
         One dict per collection: the collection.json fields plus store (the configured source's name), path,
-        kind and layout_subject (the folder layout's subject).
+        kind and layout_subject (the folder layout's subject); rows stop before their stored data exceeds
+        SEARCH_BYTES, the first row always comes.
     """
     sql = "SELECT c.* FROM collections c"
     where, args = [], []
@@ -179,5 +189,11 @@ def search(connection: sqlite3.Connection, filters: Filters) -> list[dict]:
     if filters.limit is not None:
         sql += " LIMIT ?"
         args.append(filters.limit)
-    return [{**json.loads(row["data"]), "store": row["source"], "path": row["path"], "kind": row["kind"],
-             "layout_subject": row["subject"]} for row in connection.execute(sql, args)]
+    found, size = [], 0
+    for row in connection.execute(sql, args):
+        size += len(row["data"])
+        if found and size > SEARCH_BYTES:
+            break
+        found.append({**json.loads(row["data"]), "store": row["source"], "path": row["path"], "kind": row["kind"],
+                      "layout_subject": row["subject"]})
+    return found

@@ -112,6 +112,11 @@ def test_problems_of_one_document_are_bounded():
     assert len(collection.metadata_problems({"items": [0] * 10_000})) == collection.PROBLEM_LIMIT
 
 
+@pytest.mark.parametrize("field, value", [("tags", ["t"] * 201), ("title", "t" * 1001), ("description", "d" * 100001)])
+def test_schema_bounds_author_arrays_and_strings(field, value):
+    assert any(problem.startswith(f"schema: $.{field}") for problem in collection.metadata_problems({field: value}))
+
+
 @pytest.mark.parametrize("rights", ["CC BY 4.0", "cc-by-4.0-ish", "Higgsfield", "MIT OR Apache-2.0", "LicenseRef-"])
 def test_other_rights_fail(rights):
     assert not collection.rights_valid(rights)

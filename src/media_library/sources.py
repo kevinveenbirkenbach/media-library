@@ -11,6 +11,7 @@ import time
 import tomllib
 import urllib.parse
 import urllib.request
+import weakref
 from collections.abc import Iterator
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -28,6 +29,11 @@ READ_SECONDS = 120
 PROGRESS_BYTES = 64 << 10
 PROGRESS_SECONDS = 60
 FOLDER_LIMIT = 10_000
+STREAM_SLOTS = 8
+
+
+class SourceBusy(Exception):
+    pass
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -41,6 +47,7 @@ class _Watchdog:
     def connect(self):
         self._expired = False
         self._timer = threading.Timer(READ_SECONDS, self._expire)
+        self._timer.daemon = True
         self._timer.start()
         try:
             super().connect()
@@ -62,6 +69,11 @@ class _Watchdog:
             response.close()
             raise TimeoutError(f"answer headers took longer than {READ_SECONDS} s")
         return response
+
+    def close(self):
+        with suppress(AttributeError):
+            self._timer.cancel()
+        super().close()
 
 
 class _HTTPConnection(_Watchdog, http.client.HTTPConnection):
@@ -219,11 +231,13 @@ class WebDavSource:
     url: str
     user: str = field(repr=False)
     password: str = field(repr=False)
+    slots: threading.BoundedSemaphore = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
         parsed = urllib.parse.urlparse(self.url)
         if parsed.scheme != "https" and not (parsed.scheme == "http" and _loopback(parsed.hostname)):
             raise ValueError(f"source {self.name!r}: url must be https (http only on loopback), got {self.url!r}")
+        self.slots = threading.BoundedSemaphore(STREAM_SLOTS)
 
     def _request(self, method: str, path: str, data: bytes | None = None, headers: dict | None = None):
         token = base64.b64encode(f"{self.user}:{self.password}".encode()).decode()
@@ -282,11 +296,19 @@ class WebDavSource:
             return _capped(response, METADATA_LIMIT)
 
     def stream(self, path: str, byte_range: str | None) -> Body:
+        if not self.slots.acquire(blocking=False):
+            raise SourceBusy(f"source {self.name!r} already streams {STREAM_SLOTS} files")
         forwarded = byte_range if byte_range and RANGE.fullmatch(byte_range) else None
-        response = self._request("GET", safe(path), headers={"Range": forwarded} if forwarded else None)
+        try:
+            response = self._request("GET", safe(path), headers={"Range": forwarded} if forwarded else None)
+        except BaseException:
+            self.slots.release()
+            raise
         headers = {key: response.headers[key] for key in ("Accept-Ranges", "Content-Length", "Content-Range")
                    if key in response.headers}
-        return Body(_paced(response), response.status, headers)
+        chunks = _paced(response)
+        weakref.finalize(chunks, self.slots.release)
+        return Body(chunks, response.status, headers)
 
     def write_text(self, path: str, text: str) -> None:
         self._request("PUT", safe(path), data=text.encode()).close()

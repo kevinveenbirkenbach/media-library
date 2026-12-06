@@ -225,6 +225,18 @@ def test_webdav_forwards_only_a_single_byte_range_and_hides_the_token(monkeypatc
     assert TOKEN not in repr(source)
 
 
+def test_webdav_streams_at_most_its_slots_at_once(monkeypatch):
+    monkeypatch.setattr(sources, "STREAM_SLOTS", 1)
+    source = sources.WebDavSource("cloud", "https://cloud.example.org/dav/", TOKEN, PASSWORD)
+    monkeypatch.setattr(source, "_request", lambda *_args, **_kwargs: Listing(b"data"))
+    first = source.stream("a.png", None)
+    with pytest.raises(sources.SourceBusy):
+        source.stream("b.png", None)
+    assert list(first.chunks) == [b"data"]
+    del first
+    assert list(source.stream("b.png", None).chunks) == [b"data"]
+
+
 def test_webdav_download_below_the_minimum_progress_is_aborted(monkeypatch):
     source = sources.WebDavSource("cloud", "https://cloud.example.org/dav/", TOKEN, PASSWORD)
     monkeypatch.setattr(source, "_request", lambda *_args, **_kwargs: Listing(b"slow"))

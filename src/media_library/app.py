@@ -144,6 +144,8 @@ def _file_route(app: FastAPI, wiring: Wiring) -> None:
         path = f"{collection_path}/{item}" if collection_path else item
         try:
             body = target.stream(path, request.headers.get("range"))
+        except sources.SourceBusy as error:
+            raise HTTPException(503, "the source is busy, try again") from error
         except (OSError, ValueError, http.client.HTTPException) as error:
             raise HTTPException(404, "the item cannot be read from its source") from error
         media_type, headers = _file_headers(entry["media_type"])
@@ -210,7 +212,8 @@ def create_app(config: Path, db: Path, groups_header: str | None, groups: dict[s
     by_name = {source.name: source for source in sources.load(config)}
     if not db.exists():
         index.build(db, by_name.values())
-    app = FastAPI(title="Media Library", docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(title="Media Library", docs_url=None, redoc_url=None, openapi_url=None,
+                  max_body_size=collection.METADATA_LIMIT)
     if groups_header is None:
         # Every caller is administrator here, so a DNS-rebinding page must not reach the app under a foreign host name.
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=LOOPBACK_HOSTS)
