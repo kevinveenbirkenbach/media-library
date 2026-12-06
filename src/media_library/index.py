@@ -2,7 +2,7 @@ import http.client
 import json
 import sqlite3
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -47,18 +47,14 @@ def build(db: Path, sources: Iterable[Source]) -> int:
     for source in sources:
         names.append(source.name)
         try:
-            found = list(source.collections())
+            found = list(_checked(source))
         except (OSError, ValueError, http.client.HTTPException) as error:
             print(f"kept the previous rows of {source.name}: {error}", file=sys.stderr)
             continue
         with connection:
             _drop(connection, source.name)
-            for path, data in found:
-                problems = _problems(path, data)
-                if problems:
-                    print(f"skipped {source.name}:/{path!r}: {'; '.join(problems)}", file=sys.stderr)
-                    continue
-                _insert(connection, source.name, path, data)
+            for path, text in found:
+                _insert(connection, source.name, path, json.loads(text))
     with connection:
         for (stale,) in connection.execute("SELECT DISTINCT source FROM collections").fetchall():
             if stale not in names:
@@ -66,6 +62,15 @@ def build(db: Path, sources: Iterable[Source]) -> int:
     count = connection.execute("SELECT count(*) FROM collections").fetchone()[0]
     connection.close()
     return count
+
+
+def _checked(source: Source) -> Iterator[tuple[str, str]]:
+    for path, data in source.collections():
+        problems = _problems(path, data)
+        if problems:
+            print(f"skipped {source.name}:/{path!r}: {'; '.join(problems)}", file=sys.stderr)
+            continue
+        yield path, json.dumps(data)
 
 
 def _drop(connection: sqlite3.Connection, source: str) -> None:

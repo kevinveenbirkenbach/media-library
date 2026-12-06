@@ -22,8 +22,8 @@ def _files(root: Path, entry: str) -> list[tuple[str, str]]:
         entry: a mapping `from` item, a file or folder below root.
 
     Returns:
-        (resolved path relative to root, name below the entry) per input file; a file that resolves outside root
-        raises ValueError.
+        (resolved path relative to root, name below the entry) per input file; a file that resolves outside the
+        entry and the movie's .dvc/cache raises ValueError.
     """
     path = root / safe(entry)
     if path.is_dir():
@@ -33,10 +33,14 @@ def _files(root: Path, entry: str) -> list[tuple[str, str]]:
     else:
         raise FileNotFoundError(f"{entry}: not in {root} (run dvc pull first)")
     resolved = [(file.resolve(), name) for file, name in pairs]
-    outside = sorted(str(file) for file, _ in resolved if not file.is_relative_to(root))
+    outside = _outside([file for file, _ in resolved], (path, root / ".dvc" / "cache"))
     if outside:
-        raise ValueError(f"{entry}: inputs resolve outside {root}: {outside}")
+        raise ValueError(f"{entry}: inputs resolve outside {entry} and .dvc/cache: {outside}")
     return [(file.relative_to(root).as_posix(), name) for file, name in resolved]
+
+
+def _outside(files: list[Path], allowed: tuple[Path, ...]) -> list[str]:
+    return sorted(str(file) for file in files if not any(file.is_relative_to(base) for base in allowed))
 
 
 def _copy(root: Path, source: str, library: Path, relative: str) -> bool:

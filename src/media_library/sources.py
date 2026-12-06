@@ -4,11 +4,15 @@ import ipaddress
 import json
 import os
 import re
+import socket
+import ssl
+import threading
 import time
 import tomllib
 import urllib.parse
 import urllib.request
 from collections.abc import Iterator
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Protocol
@@ -33,7 +37,53 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_OPENER = urllib.request.build_opener(_NoRedirect)
+class _Watchdog:
+    def connect(self):
+        self._expired = False
+        self._timer = threading.Timer(READ_SECONDS, self._expire)
+        self._timer.start()
+        try:
+            super().connect()
+        except BaseException:
+            self._timer.cancel()
+            raise
+
+    def _expire(self):
+        self._expired = True
+        with suppress(OSError, AttributeError):
+            self.sock.shutdown(socket.SHUT_RDWR)
+
+    def getresponse(self):
+        try:
+            response = super().getresponse()
+        finally:
+            self._timer.cancel()
+        if self._expired:
+            response.close()
+            raise TimeoutError(f"answer headers took longer than {READ_SECONDS} s")
+        return response
+
+
+class _HTTPConnection(_Watchdog, http.client.HTTPConnection):
+    pass
+
+
+class _HTTPSConnection(_Watchdog, http.client.HTTPSConnection):
+    pass
+
+
+class _HTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_HTTPConnection, req)
+
+
+class _HTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_HTTPSConnection, req, context=_TLS)
+
+
+_TLS = ssl.create_default_context()
+_OPENER = urllib.request.build_opener(_NoRedirect, _HTTPHandler, _HTTPSHandler)
 
 
 def _loopback(host: str | None) -> bool:
@@ -167,7 +217,7 @@ class LocalSource:
 class WebDavSource:
     name: str
     url: str
-    user: str
+    user: str = field(repr=False)
     password: str = field(repr=False)
 
     def __post_init__(self):
@@ -189,7 +239,11 @@ class WebDavSource:
             The normalised direct children of folder as (path, is_folder); any other href is dropped.
         """
         with self._request("PROPFIND", folder, headers={"Depth": "1"}) as response:
-            tree = defusedxml.ElementTree.fromstring(_capped(response, METADATA_LIMIT))
+            body = _capped(response, METADATA_LIMIT)
+        try:
+            tree = defusedxml.ElementTree.fromstring(body)
+        except defusedxml.ElementTree.ParseError as error:
+            raise ValueError(f"source {self.name!r}: listing of {folder!r} is no XML: {error}") from error
         base = urllib.parse.urlparse(self.url).path.rstrip("/") + "/"
         parent = PurePosixPath(folder).as_posix()
         children = set()
@@ -228,7 +282,8 @@ class WebDavSource:
             return _capped(response, METADATA_LIMIT)
 
     def stream(self, path: str, byte_range: str | None) -> Body:
-        response = self._request("GET", safe(path), headers={"Range": byte_range} if byte_range else None)
+        forwarded = byte_range if byte_range and RANGE.fullmatch(byte_range) else None
+        response = self._request("GET", safe(path), headers={"Range": forwarded} if forwarded else None)
         headers = {key: response.headers[key] for key in ("Accept-Ranges", "Content-Length", "Content-Range")
                    if key in response.headers}
         return Body(_paced(response), response.status, headers)

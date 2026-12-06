@@ -1,4 +1,5 @@
 import hashlib
+import itertools
 import json
 import mimetypes
 import os
@@ -15,7 +16,8 @@ from media_library.paths import READ, open_beneath, read_beneath, write_beneath
 COLLECTION = "collection.json"
 SUMS = "SHA256SUMS"
 META_FILES = {COLLECTION, SUMS}
-METADATA_LIMIT = 16 << 20
+METADATA_LIMIT = 4 << 20
+PROBLEM_LIMIT = 20
 FOLDER_NAME = re.compile(r"^\d{4}-\d{2}-\d{2}_[a-z0-9]+(-[a-z0-9]+)*$")
 
 # The default constructor reads no /etc/mime.types, so media types do not differ between hosts.
@@ -115,8 +117,8 @@ def seal_beneath(root: Path, folder: str, meta: dict) -> dict:
 def metadata_problems(collection: dict) -> list[str]:
     try:
         json.dumps(collection, ensure_ascii=False).encode()
-        problems = [f"schema: {error.json_path}: {error.message}"
-                    for error in jsonschema.Draft202012Validator(schema()).iter_errors(collection)]
+        errors = jsonschema.Draft202012Validator(schema()).iter_errors(collection)
+        problems = [f"schema: {error.json_path}: {error.message}" for error in itertools.islice(errors, PROBLEM_LIMIT)]
     except (UnicodeEncodeError, RecursionError) as error:
         return [f"collection: {type(error).__name__}"]
     rights = collection.get("rights")

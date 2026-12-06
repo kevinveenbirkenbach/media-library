@@ -1,7 +1,10 @@
+import contextlib
 import http.client
 import io
 import json
+import socketserver
 import threading
+import time
 import urllib.error
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import ClassVar
@@ -170,6 +173,56 @@ def test_webdav_answer_slower_than_the_deadline_is_refused(monkeypatch):
     monkeypatch.setattr(sources, "READ_SECONDS", -1)
     with pytest.raises(TimeoutError):
         source._listing("")
+
+
+def test_webdav_listing_that_is_no_xml_is_a_failed_listing(monkeypatch):
+    source = sources.WebDavSource("cloud", "https://cloud.example.org/dav/", TOKEN, PASSWORD)
+    monkeypatch.setattr(source, "_request", lambda *_args, **_kwargs: Listing(b"<html><body>login"))
+    with pytest.raises(ValueError, match="no XML"):
+        source._listing("")
+
+
+def test_webdav_answer_headers_slower_than_the_deadline_are_refused(monkeypatch):
+    stop = threading.Event()
+
+    class Drip(socketserver.BaseRequestHandler):
+        def handle(self):
+            ends = time.monotonic() + 15
+            with contextlib.suppress(OSError):
+                self.request.sendall(b"HTTP/1.1 200 OK\r\nX-Drip: ")
+                while not stop.is_set() and time.monotonic() < ends:
+                    self.request.sendall(b"a")
+                    time.sleep(0.05)
+
+    server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Drip)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr(sources, "READ_SECONDS", 0.5)
+    source = sources.WebDavSource("cloud", f"http://127.0.0.1:{server.server_address[1]}/dav/", TOKEN, PASSWORD)
+    started = time.monotonic()
+    try:
+        with pytest.raises(OSError):
+            source.read("a.png")
+        assert time.monotonic() - started < 10
+    finally:
+        stop.set()
+        server.shutdown()
+        server.server_close()
+
+
+def test_webdav_forwards_only_a_single_byte_range_and_hides_the_token(monkeypatch):
+    source = sources.WebDavSource("cloud", "https://cloud.example.org/dav/", TOKEN, PASSWORD)
+    sent = []
+
+    def answer(_method, _path, headers=None, **_kwargs):
+        sent.append(headers)
+        return Listing(b"")
+
+    monkeypatch.setattr(source, "_request", answer)
+    source.stream("a.png", "bytes=0-1,5-9")
+    source.stream("a.png", "bytes=0-1")
+    assert sent == [None, {"Range": "bytes=0-1"}]
+    assert TOKEN not in repr(source)
 
 
 def test_webdav_download_below_the_minimum_progress_is_aborted(monkeypatch):

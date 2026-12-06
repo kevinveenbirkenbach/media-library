@@ -77,9 +77,11 @@ def test_export_never_writes_through_a_linked_folder(movie, tmp_path, link, targ
     assert sorted((tmp_path / target).rglob("*")) == before
 
 
-def test_export_never_reads_through_a_link_leaving_the_movie(movie, tmp_path):
-    (tmp_path / "outside-secret").write_bytes(b"secret")
-    (movie / "films/teaser-v8/work/poses/dl/list-1/02.png").symlink_to(tmp_path / "outside-secret")
+@pytest.mark.parametrize("target", ["outside-secret", "movie/.dvc/config.local", "movie/.git/config"])
+def test_export_never_reads_through_a_link_leaving_the_entry(movie, tmp_path, target):
+    (tmp_path / target).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / target).write_bytes(b"secret")
+    (movie / "films/teaser-v8/work/poses/dl/list-1/02.png").symlink_to(tmp_path / target)
     with pytest.raises(ValueError, match="resolve outside"):
         run(movie, tmp_path)
     assert not any(path.read_bytes() == b"secret" for path in (tmp_path / "lib").rglob("*") if path.is_file())

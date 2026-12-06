@@ -1,4 +1,5 @@
 import hmac
+import http.client
 import json
 import os
 import sqlite3
@@ -143,7 +144,7 @@ def _file_route(app: FastAPI, wiring: Wiring) -> None:
         path = f"{collection_path}/{item}" if collection_path else item
         try:
             body = target.stream(path, request.headers.get("range"))
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, http.client.HTTPException) as error:
             raise HTTPException(404, "the item cannot be read from its source") from error
         media_type, headers = _file_headers(entry["media_type"])
         return StreamingResponse(body.chunks, status_code=body.status, media_type=media_type,

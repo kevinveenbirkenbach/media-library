@@ -108,6 +108,10 @@ def test_spdx_and_licenseref_rights_pass(rights):
     assert collection.rights_valid(rights)
 
 
+def test_problems_of_one_document_are_bounded():
+    assert len(collection.metadata_problems({"items": [0] * 10_000})) == collection.PROBLEM_LIMIT
+
+
 @pytest.mark.parametrize("rights", ["CC BY 4.0", "cc-by-4.0-ish", "Higgsfield", "MIT OR Apache-2.0", "LicenseRef-"])
 def test_other_rights_fail(rights):
     assert not collection.rights_valid(rights)
