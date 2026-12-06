@@ -18,6 +18,7 @@ from media_library import collection
 
 HEADER = "X-Forwarded-Groups"
 GROUPS = {"viewer": "/roles/ml/viewer", "editor": "/roles/ml/editor", "administrator": "/roles/ml/administrator"}
+PROXY = ("X-Infinito-Sso-Proxy", "proxy-secret-of-the-e2e-test-0123456789")
 SHOTS = os.environ.get("ML_SHOTS")
 
 
@@ -82,7 +83,7 @@ def server(tmp_path):
                rights="CC0-1.0", tags=["jingle"])
     config = tmp_path / "sources.toml"
     config.write_text('[[sources]]\nname = "local"\ntype = "local"\npath = "lib"\n')
-    web = app_module.create_app(config, tmp_path / "index.sqlite", HEADER, GROUPS)
+    web = app_module.create_app(config, tmp_path / "index.sqlite", HEADER, GROUPS, PROXY)
     instance = uvicorn.Server(uvicorn.Config(web, host="127.0.0.1", port=0, log_level="error"))
     thread = threading.Thread(target=instance.run, daemon=True)
     thread.start()
@@ -99,7 +100,7 @@ def server(tmp_path):
 
 def page_for(browser, base, role, scheme):
     context = browser.new_context(base_url=base, color_scheme=scheme, viewport={"width": 1280, "height": 800},
-                                  extra_http_headers={HEADER: GROUPS[role]})
+                                  extra_http_headers={HEADER: GROUPS[role], PROXY[0]: PROXY[1]})
     return context.new_page()
 
 

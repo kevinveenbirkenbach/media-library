@@ -27,6 +27,25 @@ def folder(tmp_path):
     return path
 
 
+@pytest.mark.parametrize("name", [collection.COLLECTION, collection.SUMS])
+def test_seal_never_writes_through_a_symbolic_link(folder, tmp_path, name):
+    victim = tmp_path / "victim.txt"
+    victim.write_text("original")
+    (folder / name).unlink()
+    (folder / name).symlink_to(victim)
+    with pytest.raises(OSError):
+        collection.seal(folder, META)
+    assert victim.read_text() == "original"
+
+
+def test_seal_leaves_out_assets_behind_a_symbolic_link(folder, tmp_path):
+    (tmp_path / "outside.png").write_bytes(b"outside")
+    (folder / "pulled.png").symlink_to(tmp_path / "outside.png")
+    (folder / "linked").symlink_to(tmp_path)
+    assert "pulled.png" not in collection.asset_files(folder)
+    assert not any(name.startswith("linked/") for name in collection.asset_files(folder))
+
+
 def test_sealed_folder_is_valid(folder):
     assert collection.validate(folder) == []
     assert cli.main(["validate", str(folder)]) == 0

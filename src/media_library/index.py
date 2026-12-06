@@ -37,8 +37,8 @@ def build(db: Path, sources: Iterable[Source]) -> int:
         sources: the configured sources.
 
     Returns:
-        The number of indexed collections; a collection.json that is no JSON object or fails the schema is skipped
-        with a line on stderr.
+        The number of indexed collections; a collection.json that cannot be read, is no JSON object or fails the
+        schema is skipped with a line on stderr.
     """
     connection = connect(db)
     with connection:
@@ -46,9 +46,9 @@ def build(db: Path, sources: Iterable[Source]) -> int:
         connection.execute("DELETE FROM search")
         for source in sources:
             for path, data in source.collections():
-                problems = ["not a JSON object"] if data is None else metadata_problems(data)
+                problems = ["unreadable or not a JSON object"] if data is None else metadata_problems(data)
                 if problems:
-                    print(f"skipped {source.name}:/{path}: {'; '.join(problems)}", file=sys.stderr)
+                    print(f"skipped {source.name}:/{path!r}: {'; '.join(problems)}", file=sys.stderr)
                     continue
                 _insert(connection, source.name, path, data)
     count = connection.execute("SELECT count(*) FROM collections").fetchone()[0]

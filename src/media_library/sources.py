@@ -2,19 +2,22 @@ import base64
 import ipaddress
 import json
 import os
+import re
 import tomllib
 import urllib.parse
 import urllib.request
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Protocol
 
 import defusedxml.ElementTree
 
-from media_library.collection import COLLECTION
+from media_library.collection import COLLECTION, METADATA_LIMIT
+from media_library.paths import READ, open_beneath, read_beneath, safe, write_beneath
 
 DAV = "{DAV:}"
+CHUNK = 1 << 20
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -41,22 +44,63 @@ class Source(Protocol):
 
     def read(self, path: str) -> bytes: ...
 
+    def stream(self, path: str, byte_range: str | None) -> "Body": ...
+
     def write_text(self, path: str, text: str) -> None: ...
 
 
 def _parse(raw: bytes) -> dict | None:
     try:
         data = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
 
 
-def safe(path: str) -> str:
-    parts = PurePosixPath(path).parts
-    if not parts or path.startswith("/") or ".." in parts:
-        raise ValueError(f"path {path!r} leaves the source")
-    return PurePosixPath(*parts).as_posix()
+def _capped(response, limit: int) -> bytes:
+    data = response.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"answer is larger than {limit} bytes")
+    return data
+
+
+@dataclass(frozen=True)
+class Body:
+    """Args:
+        chunks: the bytes to send.
+        status: 200, or 206 for a byte range.
+        headers: Accept-Ranges, Content-Length and Content-Range as far as known.
+    """
+
+    chunks: Iterator[bytes]
+    status: int
+    headers: dict[str, str]
+
+
+RANGE = re.compile(r"bytes=(\d*)-(\d*)")
+
+
+def _span(header: str | None, size: int) -> tuple[int, int] | None:
+    match = RANGE.fullmatch(header or "")
+    if match is None or match.groups() == ("", ""):
+        return None
+    first, last = match.groups()
+    if first == "":
+        start, end = max(size - int(last), 0), size - 1
+    else:
+        start, end = int(first), min(int(last), size - 1) if last else size - 1
+    return (start, end) if start <= end else None
+
+
+def _chunks(handle, remaining: int | None) -> Iterator[bytes]:
+    with handle:
+        while remaining is None or remaining > 0:
+            block = handle.read(CHUNK if remaining is None else min(CHUNK, remaining))
+            if not block:
+                return
+            if remaining is not None:
+                remaining -= len(block)
+            yield block
 
 
 @dataclass
@@ -66,21 +110,30 @@ class LocalSource:
 
     def collections(self) -> Iterator[tuple[str, dict | None]]:
         for file in sorted(self.root.rglob(COLLECTION)):
-            parent = file.parent.relative_to(self.root).as_posix()
-            yield ("" if parent == "." else parent), _parse(file.read_bytes())
-
-    def file(self, path: str) -> Path:
-        root = self.root.resolve()
-        target = (root / safe(path)).resolve()
-        if not target.is_relative_to(root):
-            raise ValueError(f"path {path!r} leaves the source through a symbolic link")
-        return target
+            relative = file.relative_to(self.root)
+            parent = relative.parent.as_posix()
+            try:
+                data = _parse(read_beneath(self.root, relative.as_posix(), METADATA_LIMIT))
+            except (OSError, ValueError):
+                data = None
+            yield ("" if parent == "." else parent), data
 
     def read(self, path: str) -> bytes:
-        return self.file(path).read_bytes()
+        return read_beneath(self.root, path, METADATA_LIMIT)
+
+    def stream(self, path: str, byte_range: str | None) -> Body:
+        handle = os.fdopen(open_beneath(self.root, path, READ), "rb")
+        size = os.fstat(handle.fileno()).st_size
+        span = _span(byte_range, size)
+        start, end = span if span is not None else (0, size - 1)
+        handle.seek(start)
+        headers = {"Accept-Ranges": "bytes", "Content-Length": str(end - start + 1)}
+        if span:
+            headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+        return Body(_chunks(handle, end - start + 1), 206 if span else 200, headers)
 
     def write_text(self, path: str, text: str) -> None:
-        self.file(path).write_text(text)
+        write_beneath(self.root, path, text.encode())
 
 
 @dataclass
@@ -88,7 +141,7 @@ class WebDavSource:
     name: str
     url: str
     user: str
-    password: str
+    password: str = field(repr=False)
 
     def __post_init__(self):
         parsed = urllib.parse.urlparse(self.url)
@@ -106,7 +159,7 @@ class WebDavSource:
 
     def _listing(self, folder: str) -> Iterator[tuple[str, bool]]:
         with self._request("PROPFIND", folder, headers={"Depth": "1"}) as response:
-            tree = defusedxml.ElementTree.fromstring(response.read())
+            tree = defusedxml.ElementTree.fromstring(_capped(response, METADATA_LIMIT))
         base = urllib.parse.urlparse(self.url).path.rstrip("/") + "/"
         for entry in tree.iter(f"{DAV}response"):
             href = urllib.parse.unquote(urllib.parse.urlparse(entry.findtext(f"{DAV}href")).path)
@@ -127,11 +180,21 @@ class WebDavSource:
                     pending.append(path + "/")
                 elif PurePosixPath(path).name == COLLECTION:
                     parent = PurePosixPath(path).parent.as_posix()
-                    yield ("" if parent == "." else parent), _parse(self.read(path))
+                    try:
+                        data = _parse(self.read(path))
+                    except (OSError, ValueError):
+                        data = None
+                    yield ("" if parent == "." else parent), data
 
     def read(self, path: str) -> bytes:
         with self._request("GET", safe(path)) as response:
-            return response.read()
+            return _capped(response, METADATA_LIMIT)
+
+    def stream(self, path: str, byte_range: str | None) -> Body:
+        response = self._request("GET", safe(path), headers={"Range": byte_range} if byte_range else None)
+        headers = {key: response.headers[key] for key in ("Accept-Ranges", "Content-Length", "Content-Range")
+                   if key in response.headers}
+        return Body(_chunks(response, None), response.status, headers)
 
     def write_text(self, path: str, text: str) -> None:
         self._request("PUT", safe(path), data=text.encode()).close()

@@ -8,6 +8,8 @@ MEDIA_LIBRARY_CONTAINER: "{{ lookup('config', application_id, 'services.media-li
 MEDIA_LIBRARY_SOURCES: "{{ lookup('config', application_id, 'services.media-library.sources') }}"
 MEDIA_LIBRARY_LIBRARY_PATH: "{{ lookup('config', application_id, 'services.media-library.library_path') }}"
 MEDIA_LIBRARY_WEBDAV_CREDENTIALS: "{{ lookup('config', application_id, 'secrets.credentials.webdav') }}"
+MEDIA_LIBRARY_SSO_PROXY_HEADER: "X-Infinito-Sso-Proxy"
+MEDIA_LIBRARY_SSO_PROXY_SECRET: "{{ lookup('config', application_id, 'secrets.credentials.sso_proxy_secret') }}"
 
 MEDIA_LIBRARY_CONFIG_FILE: "{{ lookup('volume', application_id, 'sources_toml').source }}"
 MEDIA_LIBRARY_CONFIG_DIR: "{{ MEDIA_LIBRARY_CONFIG_FILE | dirname }}"

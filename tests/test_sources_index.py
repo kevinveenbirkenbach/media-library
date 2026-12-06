@@ -1,4 +1,5 @@
 import json
+import os
 
 import pytest
 
@@ -82,26 +83,47 @@ def test_local_source_refuses_escaping_paths(tmp_path, path):
         sources.LocalSource("local", tmp_path).read(path)
 
 
-def test_local_source_refuses_symbolic_links_out_of_the_root(tmp_path):
+@pytest.mark.parametrize("link", ["leak", "folder/leak", "outside/secret.txt"])
+def test_local_source_never_follows_a_symbolic_link(tmp_path, link):
     root = tmp_path / "lib"
-    root.mkdir()
+    (root / "folder").mkdir(parents=True)
     (tmp_path / "secret.txt").write_text("no")
     (root / "leak").symlink_to(tmp_path / "secret.txt")
+    (root / "folder" / "leak").symlink_to(tmp_path / "secret.txt")
+    (root / "outside").symlink_to(tmp_path)
     source = sources.LocalSource("local", root)
-    with pytest.raises(ValueError, match="symbolic link"):
-        source.read("leak")
-    with pytest.raises(ValueError, match="symbolic link"):
-        source.write_text("leak", "overwritten")
+    for action in (lambda: source.read(link), lambda: source.stream(link, None),
+                   lambda: source.write_text(link, "overwritten")):
+        with pytest.raises(OSError):
+            action()
     assert (tmp_path / "secret.txt").read_text() == "no"
 
 
-@pytest.mark.parametrize("body", ["[]", "{", '{"title": 1}'])
+@pytest.mark.parametrize("body", ["[]", "{", '{"title": 1}', "[" * 100000])
 def test_build_skips_a_broken_collection(library, body):
     _, config, db = library
     broken = config.parent / "lib" / "images" / "beavers" / "2026-12-01_broken"
     broken.mkdir()
     (broken / "collection.json").write_text(body)
     assert index.build(db, sources.load(config)) == 2
+
+
+@pytest.mark.parametrize("plant", ["link", "fifo", "oversized"])
+def test_build_skips_a_collection_json_that_is_no_bounded_regular_file(library, monkeypatch, plant):
+    _, config, db = library
+    root = config.parent / "lib"
+    broken = root / "images" / "beavers" / "2026-12-01_broken"
+    broken.mkdir()
+    target = broken / "collection.json"
+    if plant == "link":
+        target.symlink_to(next(root.rglob("collection.json")))
+    elif plant == "fifo":
+        os.mkfifo(target)
+    else:
+        target.write_text(next(root.rglob("collection.json")).read_text())
+        monkeypatch.setattr(sources, "METADATA_LIMIT", 10)
+    expected = 0 if plant == "oversized" else 2
+    assert index.build(db, sources.load(config)) == expected
 
 
 def test_webdav_credentials_come_from_named_env(tmp_path, monkeypatch):

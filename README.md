@@ -38,6 +38,7 @@ Search, filters, previews and metadata editing. Settings:
 | `ML_OAUTH2` | `true` behind oauth2-proxy, else `false` |
 | `ML_GROUPS_HEADER` | request header carrying the groups when `ML_OAUTH2=true` (Infinito.Nexus: `X-Forwarded-Groups`) |
 | `ML_GROUP_VIEWER`, `ML_GROUP_EDITOR`, `ML_GROUP_ADMINISTRATOR` | group paths matched against `X-Forwarded-Groups` when `ML_OAUTH2=true` |
+| `ML_PROXY_HEADER`, `ML_PROXY_SECRET` | header and secret the reverse proxy sends with every request when `ML_OAUTH2=true` (Infinito.Nexus: `X-Infinito-Sso-Proxy`); a request without the matching secret gets no role |
 
 Roles: `viewer` searches and previews, `editor` also edits metadata, `administrator` also rebuilds the index. Without
 OAuth2 every request is `administrator`, so `media-library serve` refuses any non-loopback address and the app answers

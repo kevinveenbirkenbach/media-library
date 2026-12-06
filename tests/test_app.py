@@ -11,6 +11,7 @@ GROUPS = {"viewer": "/roles/web-app-cst-media-library/viewer",
           "administrator": "/roles/web-app-cst-media-library/administrator"}
 PATH = "images/beavers/2026-12-03_lake-dawn"
 HEADER = "X-Forwarded-Groups"
+PROXY = ("X-Infinito-Sso-Proxy", "proxy-secret-of-the-test-0123456789")
 
 
 @pytest.fixture
@@ -28,12 +29,13 @@ def setup(tmp_path):
 
 def client(setup, oauth2):
     config, db, _ = setup
-    return TestClient(app_module.create_app(config, db, HEADER if oauth2 else None, GROUPS if oauth2 else {}),
+    return TestClient(app_module.create_app(config, db, HEADER if oauth2 else None, GROUPS if oauth2 else {},
+                                            PROXY if oauth2 else None),
                       base_url="http://localhost")
 
 
 def as_group(role):
-    return {"X-Forwarded-Groups": f"other,{GROUPS[role].lstrip('/')}"}
+    return {"X-Forwarded-Groups": f"other,{GROUPS[role].lstrip('/')}", PROXY[0]: PROXY[1]}
 
 
 @pytest.mark.parametrize("header, role", [
@@ -129,7 +131,7 @@ def test_search_limit_never_lifts_the_cap():
 
 def test_without_oauth2_a_foreign_host_name_is_refused(setup):
     config, db, _ = setup
-    web = TestClient(app_module.create_app(config, db, None, {}), base_url="http://rebound.example.org")
+    web = TestClient(app_module.create_app(config, db, None, {}, None), base_url="http://rebound.example.org")
     assert web.get("/api/me").status_code == 400
 
 
@@ -162,13 +164,53 @@ def test_serve_refuses_public_bind(monkeypatch):
 def test_oauth2_without_groups_fails_loud(setup):
     config, db, _ = setup
     with pytest.raises(ValueError, match="group path"):
-        app_module.create_app(config, db, HEADER, {"viewer": GROUPS["viewer"]})
+        app_module.create_app(config, db, HEADER, {"viewer": GROUPS["viewer"]}, PROXY)
+
+
+@pytest.mark.parametrize("proxy", [None, ("", PROXY[1]), (PROXY[0], "")])
+def test_oauth2_without_the_proxy_secret_fails_loud(setup, proxy):
+    config, db, _ = setup
+    with pytest.raises(ValueError, match="proxy"):
+        app_module.create_app(config, db, HEADER, GROUPS, proxy)
 
 
 def test_groups_from_another_header_are_ignored(setup):
     web = client(setup, oauth2=True)
-    response = web.get("/api/me", headers={"X-Auth-Request-Groups": GROUPS["administrator"]})
+    response = web.get("/api/me", headers={"X-Auth-Request-Groups": GROUPS["administrator"], PROXY[0]: PROXY[1]})
     assert response.status_code == 403
+
+
+@pytest.mark.parametrize("secret", [None, "", "wrong", PROXY[1] + "x"])
+def test_groups_without_the_proxy_secret_get_no_role(setup, secret):
+    headers = {HEADER: GROUPS["administrator"]} | ({PROXY[0]: secret} if secret is not None else {})
+    assert client(setup, oauth2=True).get("/api/me", headers=headers).status_code == 403
+
+
+def test_the_route_schema_is_not_served(setup):
+    assert client(setup, oauth2=True).get("/openapi.json", headers=as_group("viewer")).status_code == 404
+
+
+@pytest.mark.parametrize("byte_range, status, content_range, body", [
+    ("bytes=1-2", 206, "bytes 1-2/4", b"PN"), ("bytes=2-", 206, "bytes 2-3/4", b"NG"),
+    ("bytes=-1", 206, "bytes 3-3/4", b"G"), ("bytes=1-99", 206, "bytes 1-3/4", b"PNG"),
+    ("bytes=9-", 200, None, b"\x89PNG"), ("items=0-1", 200, None, b"\x89PNG"),
+])
+def test_file_route_serves_byte_ranges(setup, byte_range, status, content_range, body):
+    headers = {**as_group("viewer"), "Range": byte_range}
+    response = client(setup, oauth2=True).get("/api/file/local", params={"collection_path": PATH, "item": "a.png"},
+                                              headers=headers)
+    assert (response.status_code, response.headers.get("content-range"), response.content) == (
+        status, content_range, body)
+    assert response.headers["accept-ranges"] == "bytes"
+
+
+def test_file_route_answers_404_for_an_item_behind_a_symbolic_link(setup):
+    _, _, folder = setup
+    (folder / "a.png").unlink()
+    (folder / "a.png").symlink_to(folder.parents[3] / "secret.txt")
+    response = client(setup, oauth2=True).get("/api/file/local", params={"collection_path": PATH, "item": "a.png"},
+                                              headers=as_group("viewer"))
+    assert response.status_code == 404
 
 
 def test_from_env_requires_groups_header(setup, monkeypatch):
@@ -178,6 +220,18 @@ def test_from_env_requires_groups_header(setup, monkeypatch):
     monkeypatch.setenv("ML_OAUTH2", "true")
     monkeypatch.delenv("ML_GROUPS_HEADER", raising=False)
     with pytest.raises(SystemExit, match="ML_GROUPS_HEADER"):
+        app_module.from_env()
+
+
+def test_from_env_requires_the_proxy_secret(setup, monkeypatch):
+    config, db, _ = setup
+    monkeypatch.setenv("ML_CONFIG", str(config))
+    monkeypatch.setenv("ML_DB", str(db))
+    monkeypatch.setenv("ML_OAUTH2", "true")
+    monkeypatch.setenv("ML_GROUPS_HEADER", HEADER)
+    monkeypatch.setenv("ML_PROXY_HEADER", PROXY[0])
+    monkeypatch.delenv("ML_PROXY_SECRET", raising=False)
+    with pytest.raises(SystemExit, match="ML_PROXY_SECRET"):
         app_module.from_env()
 
 

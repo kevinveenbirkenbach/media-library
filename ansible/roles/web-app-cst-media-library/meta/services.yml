@@ -46,7 +46,7 @@ sso:
   profile:
     none_needed: the app keeps no user record; it reads the role from the oauth2-proxy group header on every request, so the user has no profile field to edit
   header_trust:
-    proxy_secret: false
+    proxy_secret: sso_proxy_secret
     switch: always
     files: [templates/env.j2]
   oauth2:

@@ -9,9 +9,12 @@ from pathlib import Path
 import jsonschema
 from license_expression import get_spdx_licensing
 
+from media_library.paths import read_beneath, write_beneath
+
 COLLECTION = "collection.json"
 SUMS = "SHA256SUMS"
 META_FILES = {COLLECTION, SUMS}
+METADATA_LIMIT = 16 << 20
 FOLDER_NAME = re.compile(r"^\d{4}-\d{2}-\d{2}_[a-z0-9]+(-[a-z0-9]+)*$")
 
 # The default constructor reads no /etc/mime.types, so media types do not differ between hosts.
@@ -45,10 +48,15 @@ def sha256(path: Path) -> str:
 
 
 def asset_files(folder: Path) -> list[str]:
+    """Returns:
+        The regular files below folder except collection.json and SHA256SUMS, without paths through a symbolic link.
+    """
+    root = folder.resolve()
     return sorted(
         path.relative_to(folder).as_posix()
         for path in folder.rglob("*")
-        if path.is_file() and path.relative_to(folder).as_posix() not in META_FILES
+        if path.is_file() and path.resolve() == root / path.relative_to(folder)
+        and path.relative_to(folder).as_posix() not in META_FILES
     )
 
 
@@ -83,9 +91,12 @@ def seal(folder: Path, meta: dict) -> dict:
         raise ValueError("; ".join(problems))
     for name, text in ((COLLECTION, json.dumps(collection, indent=2, ensure_ascii=False) + "\n"),
                        (SUMS, sums_text(collection["items"]))):
-        target = folder / name
-        if not target.is_file() or target.read_text() != text:
-            target.write_text(text)
+        try:
+            current = read_beneath(folder, name, METADATA_LIMIT)
+        except FileNotFoundError:
+            current = None
+        if current != text.encode():
+            write_beneath(folder, name, text.encode())
     return collection
 
 

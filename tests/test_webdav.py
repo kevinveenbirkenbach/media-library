@@ -58,6 +58,9 @@ def test_webdav_source_indexes_reads_and_writes(dav, tmp_path):
     assert path == "images/beavers/2026-12-03_lake dawn ü"
     assert data["title"] == "Lake dawn"
     assert source.read(f"{path}/a.png") == b"png"
+    assert b"".join(source.stream(f"{path}/a.png", None).chunks) == b"png"
+    part = source.stream(f"{path}/a.png", "bytes=1-")
+    assert (part.status, part.headers["Content-Range"], b"".join(part.chunks)) == (206, "bytes 1-2/3", b"ng")
 
     db = tmp_path / "index.sqlite"
     assert index.build(db, [source]) == 1
@@ -111,8 +114,8 @@ class Listing:
     def __exit__(self, *args):
         return False
 
-    def read(self):
-        return self.body
+    def read(self, size):
+        return self.body[:size]
 
 
 def test_webdav_listing_drops_hrefs_that_leave_the_share(monkeypatch):
@@ -123,6 +126,9 @@ def test_webdav_listing_drops_hrefs_that_leave_the_share(monkeypatch):
     source = sources.WebDavSource("cloud", "https://cloud.example.org/dav/", TOKEN, PASSWORD)
     monkeypatch.setattr(source, "_request", lambda *_args, **_kwargs: Listing(body))
     assert list(source._listing("")) == [("images", True)]
+    monkeypatch.setattr(sources, "METADATA_LIMIT", len(body) - 1)
+    with pytest.raises(ValueError, match="larger than"):
+        list(source._listing(""))
 
 
 @pytest.mark.parametrize("url", ["http://cloud.example.org/dav/", "http://localhost/dav/", "ftp://127.0.0.1/dav/", "file:///etc/"])

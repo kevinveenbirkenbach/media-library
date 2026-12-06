@@ -1,3 +1,4 @@
+import hmac
 import json
 import os
 import sqlite3
@@ -8,7 +9,7 @@ from importlib.resources.abc import Traversable
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -55,10 +56,12 @@ class Wiring:
     connection: Callable[[], Iterator[sqlite3.Connection]]
 
 
-def _check_groups(groups_header: str | None, groups: dict[str, str]) -> None:
+def _check_groups(groups_header: str | None, groups: dict[str, str], proxy: tuple[str, str] | None) -> None:
     oauth2 = groups_header is not None
     if oauth2 and not groups_header.strip():
         raise ValueError("groups_header is empty")
+    if oauth2 and not (proxy and all(proxy)):
+        raise ValueError("oauth2 needs the proxy header and its secret")
     missing = [role for role in rbac.ROLES if oauth2 and not groups.get(role)]
     if missing:
         raise ValueError(f"oauth2 needs a group path for {missing}")
@@ -74,10 +77,14 @@ def _connector(db: Path) -> Callable[[], Iterator[sqlite3.Connection]]:
     return connection
 
 
-def _guard(groups_header: str | None, groups: dict[str, str]) -> Callable[[str], Callable[[Request], str]]:
+def _guard(groups_header: str | None, groups: dict[str, str],
+           proxy: tuple[str, str] | None) -> Callable[[str], Callable[[Request], str]]:
     def role(request: Request) -> str | None:
         if groups_header is None:
             return "administrator"
+        header, secret = proxy
+        if not hmac.compare_digest(request.headers.get(header, "").encode(), secret.encode()):
+            return None
         return rbac.role_for(request.headers.get(groups_header), groups)
 
     def need(level: str):
@@ -118,17 +125,20 @@ def _read_routes(app: FastAPI, static: Traversable, oauth2: bool, wiring: Wiring
 
 def _file_route(app: FastAPI, wiring: Wiring) -> None:
     @app.get("/api/file/{source}")
-    def file(source: str, collection_path: str, item: str, _: str = Depends(wiring.need("viewer")),
-             handle=Depends(wiring.connection)):
+    def file(source: str, collection_path: str, item: str, request: Request,
+             _: str = Depends(wiring.need("viewer")), handle=Depends(wiring.connection)):
         data = index.get(handle, source, collection_path)
         entry = next((entry for entry in (data or {}).get("items", []) if entry["path"] == item), None)
         if entry is None:
             raise HTTPException(404, "not an item of an indexed collection")
         target = _source_of(wiring.by_name, source)
         path = f"{collection_path}/{item}" if collection_path else item
-        if isinstance(target, sources.LocalSource):
-            return FileResponse(target.file(path), media_type=entry["media_type"], headers=UNTRUSTED_FILE)
-        return Response(target.read(path), media_type=entry["media_type"], headers=UNTRUSTED_FILE)
+        try:
+            body = target.stream(path, request.headers.get("range"))
+        except (OSError, ValueError) as error:
+            raise HTTPException(404, "the item cannot be read from its source") from error
+        return StreamingResponse(body.chunks, status_code=body.status, media_type=entry["media_type"],
+                                 headers={**body.headers, **UNTRUSTED_FILE})
 
 
 def _write_routes(app: FastAPI, wiring: Wiring) -> None:
@@ -158,28 +168,31 @@ def _write_routes(app: FastAPI, wiring: Wiring) -> None:
         return {"collections": index.build(wiring.db, wiring.by_name.values())}
 
 
-def create_app(config: Path, db: Path, groups_header: str | None, groups: dict[str, str]) -> FastAPI:
+def create_app(config: Path, db: Path, groups_header: str | None, groups: dict[str, str],
+               proxy: tuple[str, str] | None) -> FastAPI:
     """Args:
         config: sources TOML (see sources.load).
         db: SQLite index file; built at start when missing.
         groups_header: behind oauth2-proxy, the request header carrying the comma-separated groups (Infinito.Nexus:
             X-Forwarded-Groups). None: no oauth2, every request is administrator, so the caller must bind to loopback.
         groups: role name to group path; required for every role when groups_header is set.
+        proxy: header name and secret the reverse proxy sends with every request; required when groups_header is
+            set. A request without the matching secret gets no role.
 
     Returns:
         The FastAPI application.
     """
-    _check_groups(groups_header, groups)
+    _check_groups(groups_header, groups, proxy)
     by_name = {source.name: source for source in sources.load(config)}
     if not db.exists():
         index.build(db, by_name.values())
-    app = FastAPI(title="Media Library", docs_url=None, redoc_url=None)
+    app = FastAPI(title="Media Library", docs_url=None, redoc_url=None, openapi_url=None)
     if groups_header is None:
         # Every caller is administrator here, so a DNS-rebinding page must not reach the app under a foreign host name.
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=LOOPBACK_HOSTS)
     static = files("media_library").joinpath("static")
     app.mount("/static", StaticFiles(directory=str(static)), name="static")
-    wiring = Wiring(db, by_name, _guard(groups_header, groups), _connector(db))
+    wiring = Wiring(db, by_name, _guard(groups_header, groups, proxy), _connector(db))
     _read_routes(app, static, groups_header is not None, wiring)
     _file_route(app, wiring)
     _write_routes(app, wiring)
@@ -191,6 +204,7 @@ def from_env() -> FastAPI:
         ML_CONFIG: sources TOML. ML_DB: index file. ML_OAUTH2: true or false.
         ML_GROUPS_HEADER: header carrying the groups, needed when ML_OAUTH2 is true.
         ML_GROUP_VIEWER, ML_GROUP_EDITOR, ML_GROUP_ADMINISTRATOR: group paths, needed when ML_OAUTH2 is true.
+        ML_PROXY_HEADER, ML_PROXY_SECRET: header and secret the reverse proxy sends, needed when ML_OAUTH2 is true.
     """
     for key in ("ML_CONFIG", "ML_DB", "ML_OAUTH2"):
         if key not in os.environ:
@@ -198,10 +212,12 @@ def from_env() -> FastAPI:
     if os.environ["ML_OAUTH2"] not in {"true", "false"}:
         raise SystemExit("ML_OAUTH2 must be true or false")
     oauth2 = os.environ["ML_OAUTH2"] == "true"
-    if oauth2 and not os.environ.get("ML_GROUPS_HEADER"):
-        raise SystemExit("ML_OAUTH2=true needs ML_GROUPS_HEADER")
+    for key in ("ML_GROUPS_HEADER", "ML_PROXY_HEADER", "ML_PROXY_SECRET"):
+        if oauth2 and not os.environ.get(key):
+            raise SystemExit(f"ML_OAUTH2=true needs {key}")
     return create_app(
         Path(os.environ["ML_CONFIG"]), Path(os.environ["ML_DB"]),
         os.environ["ML_GROUPS_HEADER"] if oauth2 else None,
         {role: os.environ.get(f"ML_GROUP_{role.upper()}", "") for role in rbac.ROLES},
+        (os.environ["ML_PROXY_HEADER"], os.environ["ML_PROXY_SECRET"]) if oauth2 else None,
     )

@@ -51,6 +51,15 @@ def snapshot(root):
     return {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in sorted(root.rglob("*")) if path.is_file()}
 
 
+def test_export_never_writes_through_a_symbolic_link(movie, tmp_path):
+    folder = tmp_path / "lib/models/beavers/2026-11-29_beaver-avatar"
+    folder.mkdir(parents=True)
+    (folder / "beaver.blend").symlink_to(tmp_path / "victim")
+    with pytest.raises(OSError):
+        run(movie, tmp_path)
+    assert not (tmp_path / "victim").exists()
+
+
 def test_export_writes_valid_collections_and_second_run_changes_nothing(movie, tmp_path):
     assert run(movie, tmp_path) == [
         "models/beavers/2026-11-29_beaver-avatar/beaver.blend",
