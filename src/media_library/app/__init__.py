@@ -3,6 +3,7 @@ import http.client
 import json
 import os
 import sqlite3
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -346,7 +347,11 @@ def _write_routes(app: FastAPI, wiring: Wiring) -> None:
         try:
             changes = await _edit_body(request)
             with _index_errors():
-                return await run_in_threadpool(_apply_edit, wiring, handle, source, collection_path, changes)
+                try:
+                    return await run_in_threadpool(_apply_edit, wiring, handle, source, collection_path, changes)
+                except (OSError, http.client.HTTPException) as error:
+                    print(f"edit of {source!r} {collection_path!r} failed: {str(error)!r}", file=sys.stderr)
+                    raise HTTPException(502, "the source cannot be read or written, try again") from error
         finally:
             app.state.edits.release()
 

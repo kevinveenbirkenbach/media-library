@@ -60,6 +60,25 @@ def test_a_dripping_head_gets_no_extra_time(port):
     assert time.monotonic() - started < 3
 
 
+@pytest.mark.parametrize("head, rest", [
+    (b"GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\n", b"x"),
+    (b"GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n", b"x"),
+    (b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n", b"1\r\nx\r\n"),
+])
+def test_a_body_still_unread_after_the_answer_closes_the_connection(port, head, rest):
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
+        conn.sendall(head)
+        received = b""
+        while not received.endswith(b"ok"):
+            received += conn.recv(65536)
+        started = time.monotonic()
+        with contextlib.suppress(OSError):
+            conn.sendall(rest)
+        with contextlib.suppress(OSError):
+            read_until_closed(conn)
+    assert time.monotonic() - started < 3
+
+
 def test_a_kept_alive_connection_gets_a_new_head_deadline(port):
     with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
         conn.sendall(REQUEST)

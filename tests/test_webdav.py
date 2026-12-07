@@ -264,6 +264,48 @@ def test_webdav_listing_with_a_dtd_is_a_failed_listing(monkeypatch):
         source._listing("")
 
 
+@pytest.mark.parametrize("encoding", ["bogus", "base64"])
+def test_webdav_listing_declaring_an_unusable_encoding_is_a_failed_listing(monkeypatch, encoding):
+    body = f'<?xml version="1.0" encoding="{encoding}"?><d:multistatus xmlns:d="DAV:"/>'
+    source = sources.WebDavSource("cloud", "https://cloud.example.org/dav/", TOKEN, PASSWORD)
+    monkeypatch.setattr(source, "_request", lambda *_args, **_kwargs: Listing(body.encode()))
+    with pytest.raises(ValueError, match="no XML"):
+        source._listing("")
+
+
+def test_webdav_listing_above_the_attribute_budget_is_a_failed_listing(monkeypatch):
+    monkeypatch.setattr(sources, "LISTING_ATTRIBUTES", 2)
+    body = '<d:multistatus xmlns:d="DAV:"><d:response a="" b=""/></d:multistatus>'
+    source = sources.WebDavSource("cloud", "https://cloud.example.org/dav/", TOKEN, PASSWORD)
+    monkeypatch.setattr(source, "_request", lambda *_args, **_kwargs: Listing(body.encode()))
+    with pytest.raises(ValueError, match="more than 2 attributes"):
+        source._listing("")
+
+
+def test_webdav_listing_above_the_name_budget_is_a_failed_listing(monkeypatch):
+    monkeypatch.setattr(sources, "LISTING_NAMES", 3)
+    body = '<d:multistatus xmlns:d="DAV:"><a/><b/><c/></d:multistatus>'
+    source = sources.WebDavSource("cloud", "https://cloud.example.org/dav/", TOKEN, PASSWORD)
+    monkeypatch.setattr(source, "_request", lambda *_args, **_kwargs: Listing(body.encode()))
+    with pytest.raises(ValueError, match="more than 3 distinct names"):
+        source._listing("")
+
+
+def test_webdav_failed_listing_reports_the_share_text_escaped(monkeypatch, capsys, tmp_path):
+    reason = "x\x1b]0;t\x07\x1b[2J\r\x9b"
+    source = sources.WebDavSource("cloud", "https://cloud.example.org/dav/", TOKEN, PASSWORD)
+
+    def refused(*_args, **_kwargs):
+        raise urllib.error.HTTPError("https://cloud.example.org/dav/", 500, reason, {}, None)
+
+    monkeypatch.setattr(source, "_request", refused)
+    built = index.build(tmp_path / "index.sqlite", [source])
+    assert set(built.kept) == {"cloud"}
+    err = capsys.readouterr().err
+    assert "kept the previous rows of cloud" in err
+    assert not any(char in err for char in "\x1b\x07\r\x9b")
+
+
 def test_webdav_listing_above_the_element_budget_is_a_failed_listing(monkeypatch):
     monkeypatch.setattr(sources, "LISTING_ELEMENTS", 3)
     body = '<d:multistatus xmlns:d="DAV:"><a/><b/><c/></d:multistatus>'

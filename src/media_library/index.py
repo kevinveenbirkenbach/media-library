@@ -173,7 +173,7 @@ def _refresh(connection: sqlite3.Connection, source: Source) -> str | None:
                 _insert(connection, source.name, path, json.loads(text))
         _checkpoint(connection)
     except (OSError, ValueError, http.client.HTTPException, sqlite3.OperationalError) as error:
-        print(f"kept the previous rows of {source.name}: {error}", file=sys.stderr)
+        print(f"kept the previous rows of {source.name}: {str(error)!r}", file=sys.stderr)
         return str(error)
     return None
 

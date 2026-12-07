@@ -35,6 +35,8 @@ PATH_LIMIT = 4096
 HREF_CHARS = 3 * PATH_LIMIT
 NAMESPACE_CHARS = 256
 LISTING_ELEMENTS = 200_000
+LISTING_ATTRIBUTES = 20_000
+LISTING_NAMES = 4096
 CRAWL_BYTES = 16 << 20
 STREAM_SLOTS = 8
 
@@ -353,7 +355,7 @@ class WebDavSource:
             body = _capped(response, METADATA_LIMIT)
         try:
             tree = self._xml(body, folder)
-        except defusedxml.ElementTree.ParseError as error:
+        except (defusedxml.ElementTree.ParseError, LookupError) as error:
             raise ValueError(f"source {self.name!r}: listing of {folder!r} is no XML: {error}") from error
         if tree.tag != f"{DAV}multistatus":
             raise ValueError(f"source {self.name!r}: listing of {folder!r} is no DAV:multistatus")
@@ -377,15 +379,18 @@ class WebDavSource:
         return children
 
     def _xml(self, body: bytes, folder: str):
+        at = f"source {self.name!r}: listing of {folder!r}"
+        if body.count(b"=") > LISTING_ATTRIBUTES:
+            raise ValueError(f"{at} holds more than {LISTING_ATTRIBUTES} attributes")
         parser = defusedxml.ElementTree.DefusedXMLParser(forbid_dtd=True)
         declared = parser.parser.StartNamespaceDeclHandler
         started = parser.parser.StartElementHandler
         elements = 0
+        names = set()
 
         def declare(prefix, uri):
             if len(uri or "") > NAMESPACE_CHARS:
-                raise ValueError(f"source {self.name!r}: listing of {folder!r} declares a namespace above "
-                                 f"{NAMESPACE_CHARS} characters")
+                raise ValueError(f"{at} declares a namespace above {NAMESPACE_CHARS} characters")
             if declared is not None:
                 declared(prefix, uri)
 
@@ -393,8 +398,11 @@ class WebDavSource:
             nonlocal elements
             elements += 1
             if elements > LISTING_ELEMENTS:
-                raise ValueError(f"source {self.name!r}: listing of {folder!r} holds more than "
-                                 f"{LISTING_ELEMENTS} elements")
+                raise ValueError(f"{at} holds more than {LISTING_ELEMENTS} elements")
+            names.add(tag)
+            names.update(attributes[::2])
+            if len(names) > LISTING_NAMES:
+                raise ValueError(f"{at} uses more than {LISTING_NAMES} distinct names")
             return started(tag, attributes)
 
         parser.parser.StartNamespaceDeclHandler = declare

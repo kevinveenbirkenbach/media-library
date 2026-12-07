@@ -1,3 +1,4 @@
+import http.client
 import json
 
 import pytest
@@ -57,6 +58,22 @@ def test_an_edit_during_a_build_gets_503_and_writes_nothing(setup):
                            headers=as_group("editor"))
     assert response.status_code == 503
     assert (folder / "collection.json").read_bytes() == before
+
+
+@pytest.mark.parametrize("failure", [OSError("share \x1b[2J\r\x07"), http.client.BadStatusLine("XTTP \x1b[1A\r")])
+def test_an_edit_the_source_cannot_serve_gets_502_and_logs_it_escaped(setup, monkeypatch, capsys, failure):
+    web = client(setup, oauth2=True)
+
+    def broken(*_args, **_kwargs):
+        raise failure
+
+    monkeypatch.setattr(sources.LocalSource, "read", broken)
+    response = web.put("/api/collection/local", params={"collection_path": PATH}, json={"title": "Lost"},
+                       headers=as_group("editor"))
+    assert response.status_code == 502
+    err = capsys.readouterr().err
+    assert "edit of 'local'" in err
+    assert not any(char in err for char in "\x1b\x07\r")
 
 
 @pytest.mark.parametrize("body", [{"items": []}, {"rights": "Higgsfield"}, {"date": "yesterday"}])

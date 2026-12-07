@@ -20,6 +20,11 @@ class HeadDeadline(H11Protocol):
         if self.conn.their_state is not h11.IDLE:
             self._disarm()
 
+    def on_response_complete(self) -> None:
+        super().on_response_complete()
+        if self.conn.their_state not in (h11.IDLE, h11.DONE) and not self.transport.is_closing():
+            self.transport.close()
+
     def connection_lost(self, exc: Exception | None) -> None:
         self._disarm()
         super().connection_lost(exc)
