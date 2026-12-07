@@ -34,6 +34,7 @@ FOLDER_LIMIT = 10_000
 PATH_LIMIT = 4096
 HREF_CHARS = 3 * PATH_LIMIT
 NAMESPACE_CHARS = 256
+LISTING_ELEMENTS = 200_000
 CRAWL_BYTES = 16 << 20
 STREAM_SLOTS = 8
 
@@ -376,8 +377,10 @@ class WebDavSource:
         return children
 
     def _xml(self, body: bytes, folder: str):
-        parser = defusedxml.ElementTree.DefusedXMLParser()
+        parser = defusedxml.ElementTree.DefusedXMLParser(forbid_dtd=True)
         declared = parser.parser.StartNamespaceDeclHandler
+        started = parser.parser.StartElementHandler
+        elements = 0
 
         def declare(prefix, uri):
             if len(uri or "") > NAMESPACE_CHARS:
@@ -386,7 +389,16 @@ class WebDavSource:
             if declared is not None:
                 declared(prefix, uri)
 
+        def start(tag, attributes):
+            nonlocal elements
+            elements += 1
+            if elements > LISTING_ELEMENTS:
+                raise ValueError(f"source {self.name!r}: listing of {folder!r} holds more than "
+                                 f"{LISTING_ELEMENTS} elements")
+            return started(tag, attributes)
+
         parser.parser.StartNamespaceDeclHandler = declare
+        parser.parser.StartElementHandler = start
         parser.feed(body)
         return parser.close()
 

@@ -9,7 +9,7 @@ from media_library import collection, export, index, sources
 
 
 def serve_allowed(host: str, environ: dict) -> bool:
-    if environ.get("ML_OAUTH2") == "true" or environ.get("ML_PUBLISHED_ON_LOOPBACK") == "true":
+    if environ.get("ML_OAUTH2") == "true":
         return True
     if host == "localhost":
         return True
@@ -59,12 +59,14 @@ def _export(args: argparse.Namespace) -> int:
 
 def _serve(args: argparse.Namespace) -> int:
     if not serve_allowed(args.host, os.environ):
-        print("without ML_OAUTH2=true the app binds to loopback only; inside a container whose port is "
-              "published on 127.0.0.1 set ML_PUBLISHED_ON_LOOPBACK=true", file=sys.stderr)
+        print("without ML_OAUTH2=true the app binds to loopback only", file=sys.stderr)
         return 1
     import uvicorn
 
-    uvicorn.run("media_library.app:from_env", factory=True, host=args.host, port=args.port, proxy_headers=False)
+    from media_library.app.protocol import HeadDeadline
+
+    uvicorn.run("media_library.app:from_env", factory=True, host=args.host, port=args.port, proxy_headers=False,
+                http=HeadDeadline)
     return 0
 
 

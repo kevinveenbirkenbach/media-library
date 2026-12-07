@@ -1,0 +1,73 @@
+import contextlib
+import socket
+import threading
+import time
+
+import pytest
+import uvicorn
+
+from media_library.app import protocol
+
+REQUEST = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
+PARTIAL = b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Slow: "
+
+
+async def answer(_scope, _receive, send):
+    await send({"type": "http.response.start", "status": 200, "headers": [(b"content-length", b"2")]})
+    await send({"type": "http.response.body", "body": b"ok"})
+
+
+@pytest.fixture
+def port(monkeypatch):
+    monkeypatch.setattr(protocol, "HEAD_SECONDS", 0.5)
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    server = uvicorn.Server(uvicorn.Config(answer, http=protocol.HeadDeadline, lifespan="off", log_level="warning"))
+    thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+    thread.start()
+    while not server.started:
+        time.sleep(0.01)
+    try:
+        yield listener.getsockname()[1]
+    finally:
+        server.should_exit = True
+        thread.join(5)
+
+
+def read_until_closed(conn):
+    received = b""
+    while chunk := conn.recv(65536):
+        received += chunk
+    return received
+
+
+@pytest.mark.parametrize("head", [b"", PARTIAL])
+def test_a_connection_without_a_complete_head_closes_at_the_head_deadline(port, head):
+    started = time.monotonic()
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
+        conn.sendall(head)
+        assert read_until_closed(conn) == b""
+    assert time.monotonic() - started < 3
+
+
+def test_a_dripping_head_gets_no_extra_time(port):
+    started = time.monotonic()
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as conn, contextlib.suppress(OSError):
+        conn.sendall(PARTIAL)
+        while time.monotonic() - started < 5:
+            conn.sendall(b"a")
+            time.sleep(0.05)
+    assert time.monotonic() - started < 3
+
+
+def test_a_kept_alive_connection_gets_a_new_head_deadline(port):
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
+        conn.sendall(REQUEST)
+        received = b""
+        while not received.endswith(b"ok"):
+            received += conn.recv(65536)
+        assert received.startswith(b"HTTP/1.1 200")
+        started = time.monotonic()
+        conn.sendall(PARTIAL)
+        assert read_until_closed(conn) == b""
+    assert time.monotonic() - started < 3

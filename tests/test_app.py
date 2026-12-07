@@ -290,7 +290,7 @@ def test_without_oauth2_everyone_is_administrator(setup):
     ("127.0.0.1", {}, True), ("::1", {}, True), ("localhost", {}, True),
     ("0.0.0.0", {}, False), ("192.168.1.5", {}, False), ("example.org", {}, False),
     ("0.0.0.0", {"ML_OAUTH2": "true"}, True), ("0.0.0.0", {"ML_OAUTH2": "false"}, False),
-    ("0.0.0.0", {"ML_PUBLISHED_ON_LOOPBACK": "true"}, True),
+    ("0.0.0.0", {"ML_PUBLISHED_ON_LOOPBACK": "true"}, False),
 ])
 def test_serve_binds_loopback_without_oauth2(host, environ, allowed):
     assert cli.serve_allowed(host, environ) is allowed
@@ -298,7 +298,6 @@ def test_serve_binds_loopback_without_oauth2(host, environ, allowed):
 
 def test_serve_refuses_public_bind(monkeypatch):
     monkeypatch.delenv("ML_OAUTH2", raising=False)
-    monkeypatch.delenv("ML_PUBLISHED_ON_LOOPBACK", raising=False)
     assert cli.main(["serve", "--host", "0.0.0.0", "--port", "8080"]) == 1
 
 

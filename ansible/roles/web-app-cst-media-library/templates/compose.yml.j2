@@ -11,6 +11,10 @@
       args:
         APP_UID: "{{ MEDIA_LIBRARY_UID }}"
     {{ lookup('compose_only', 'container_name', MEDIA_LIBRARY_CONTAINER) }}
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     {{ lookup('container_volumes', service_name) | indent(4) }}
     {{ lookup('container_ports', ['media-library', 'http', DOCKER_BIND_HOST]) | indent(4) }}
     {{ lookup('container_healthcheck', service_name) | indent(4) }}

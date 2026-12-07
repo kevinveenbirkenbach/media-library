@@ -255,6 +255,24 @@ def test_webdav_listing_with_an_overlong_namespace_is_a_failed_listing(monkeypat
         source._listing("")
 
 
+def test_webdav_listing_with_a_dtd_is_a_failed_listing(monkeypatch):
+    body = ('<!DOCTYPE d:multistatus [<!ATTLIST d:response x CDATA "' + "a" * 1024 + '">]>'
+            '<d:multistatus xmlns:d="DAV:"><d:response/></d:multistatus>')
+    source = sources.WebDavSource("cloud", "https://cloud.example.org/dav/", TOKEN, PASSWORD)
+    monkeypatch.setattr(source, "_request", lambda *_args, **_kwargs: Listing(body.encode()))
+    with pytest.raises(ValueError, match="DTD"):
+        source._listing("")
+
+
+def test_webdav_listing_above_the_element_budget_is_a_failed_listing(monkeypatch):
+    monkeypatch.setattr(sources, "LISTING_ELEMENTS", 3)
+    body = '<d:multistatus xmlns:d="DAV:"><a/><b/><c/></d:multistatus>'
+    source = sources.WebDavSource("cloud", "https://cloud.example.org/dav/", TOKEN, PASSWORD)
+    monkeypatch.setattr(source, "_request", lambda *_args, **_kwargs: Listing(body.encode()))
+    with pytest.raises(ValueError, match="more than 3 elements"):
+        source._listing("")
+
+
 def test_webdav_forwards_only_a_single_byte_range_and_hides_the_token(monkeypatch):
     source = sources.WebDavSource("cloud", "https://cloud.example.org/dav/", TOKEN, PASSWORD)
     sent = []

@@ -86,16 +86,16 @@ def test_items_are_sorted_typed_and_bytes_untouched(folder):
 
 def test_validate_names_every_missing_extra_and_changed_file(folder, capsys):
     (folder / "lake.png").unlink()
-    (folder / "new.png").write_bytes(b"new")
+    (folder / "new\x1b[2J.png").write_bytes(b"new")
     (folder / "theme.flac").write_bytes(b"flac-bytes-edited")
     assert cli.main(["validate", str(folder)]) == 1
     assert capsys.readouterr().out.splitlines() == [
-        f"{folder}: missing: lake.png", f"{folder}: extra: new.png", f"{folder}: changed: theme.flac"]
+        f"{folder}: missing: 'lake.png'", f"{folder}: extra: 'new\\x1b[2J.png'", f"{folder}: changed: 'theme.flac'"]
 
 
 def test_same_size_edit_is_changed(folder):
     (folder / "lake.png").write_bytes(b"PNG-bytes")
-    assert collection.validate(folder) == ["changed: lake.png"]
+    assert collection.validate(folder) == ["changed: 'lake.png'"]
 
 
 def test_stale_sha256sums_is_reported(folder):
@@ -148,4 +148,4 @@ def test_folder_name_rule(name, ok):
 def test_misnamed_folder_still_checks_files(folder):
     renamed = folder.rename(folder.parent / "Beaver")
     (renamed / "lake.png").unlink()
-    assert collection.validate(renamed) == ["folder: 'Beaver' is not <date>_<slug>", "missing: lake.png"]
+    assert collection.validate(renamed) == ["folder: 'Beaver' is not <date>_<slug>", "missing: 'lake.png'"]

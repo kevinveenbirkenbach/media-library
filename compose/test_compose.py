@@ -1,5 +1,6 @@
 import json
 import os
+import socket
 import subprocess
 import time
 from pathlib import Path
@@ -29,8 +30,11 @@ def stack(tmp_path):
                              "rights": "CC0-1.0", "tags": ["lake"]})
     sources = tmp_path / "sources.toml"
     sources.write_text('[[sources]]\nname = "local"\ntype = "local"\npath = "/library"\n')
-    # compose.yml interpolates ML_PORT before probe.yml resets its ports, so it must be set although nothing binds it.
-    env = {**os.environ, "ML_PORT": "8080", "ML_LIBRARY": str(tmp_path / "lib"), "ML_SOURCES": str(sources)}
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = str(free.getsockname()[1])
+    env = {**os.environ, "ML_PORT": port, "ML_UID": str(os.getuid()), "ML_LIBRARY": str(tmp_path / "lib"),
+           "ML_SOURCES": str(sources)}
     compose(env, "build", "app")
     try:
         yield env
@@ -41,7 +45,7 @@ def stack(tmp_path):
 def test_compose_serves_the_local_source_within_60_seconds(stack):
     started = time.monotonic()
     compose(stack, "up", "--detach", "app")
-    probe = compose(stack, "run", "--rm", "probe", "http://app:8080/api/search?q=dawn")
+    probe = compose(stack, "run", "--rm", "probe", f"http://127.0.0.1:{stack['ML_PORT']}/api/search?q=dawn")
     assert time.monotonic() - started < 60
     assert [(row["store"], row["path"], row["title"]) for row in json.loads(probe.stdout)] == [
         ("local", "image/lake", "Compose dawn")]

@@ -53,10 +53,11 @@ Load limits: at most 100 requests at once and 10 per user (a request without the
 address); up to 64 more of a user wait up to 10 s for a slot (503 after that or above 64). Two searches run at once
 and one per user (503 above), a query holds at most 1024 characters and 16 words (422 above); one edit at a time
 (another gets 429, one during an index rebuild 503) with a body of at most 1 MiB (413 above); each source streams at
-most 8 files at once (503 above) and each user 2, its further downloads wait up to 10 s for one of them to end. Every
-message of an answer must leave within 16 s, and a search answer or download ends when the client reads slower than
+most 8 files at once (503 above) and each user 2, its further downloads wait up to 10 s for one of them to end. A
+request head must arrive within 10 s of its connection or first byte, every message of an answer must leave within 16 s, and a search answer or download ends when the client reads slower than
 64 KiB/s over any minute. A WebDAV answer must arrive within 120 s and a download must send 64 KiB per minute, each
-read included. A `collection.json` with more than 200 000 brackets is skipped, and an edit that would write one gets
+read included. A `collection.json` with more than 200 000 brackets is skipped, a WebDAV listing with a DTD or more than
+200 000 elements fails, and an edit that would write one gets
 422. A source whose listing fails or exceeds a budget keeps its previous rows; `POST /api/reindex` answers
 `{"collections": N, "kept": {source: reason}}` and `media-library index` exits 1 for such a source.
 
@@ -76,11 +77,8 @@ cp sources.example.toml sources.toml   # keep the local source at /library
 ML_PORT=8080 ML_UID=10001 ML_LIBRARY=/path/to/library docker compose up --build
 ```
 
-The app listens on `127.0.0.1:$ML_PORT`. WebDAV credentials go into `.env` (git-ignored). Every request is
-`administrator` here, and inside the container the app listens on all addresses, so only Docker's `127.0.0.1` publish
-keeps other hosts out: Docker Engine before 28.0 lets a host that routes to the container network reach the
-container's port directly. Use Docker Engine 28.0 or later, or drop forwarded traffic to Docker networks in the host
-firewall.
+The app runs in the host's network and listens on `127.0.0.1:$ML_PORT` only, because every request is
+`administrator` here; host networking needs Docker Engine on Linux. WebDAV credentials go into `.env` (git-ignored).
 
 ## Development
 

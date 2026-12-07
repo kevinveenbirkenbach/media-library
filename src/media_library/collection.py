@@ -150,8 +150,8 @@ def validate(folder: Path) -> list[str]:
 def _item_problems(folder: Path, items: list[dict]) -> list[str]:
     listed = {item["path"]: item for item in items}
     on_disk = set(asset_files(folder))
-    problems = [f"missing: {name}" for name in sorted(listed.keys() - on_disk)]
-    problems += [f"extra: {name}" for name in sorted(on_disk - listed.keys())]
+    problems = [f"missing: {name!r}" for name in sorted(listed.keys() - on_disk)]
+    problems += [f"extra: {name!r}" for name in sorted(on_disk - listed.keys())]
     for name in sorted(listed.keys() & on_disk):
         item = listed[name]
         try:
@@ -159,7 +159,7 @@ def _item_problems(folder: Path, items: list[dict]) -> list[str]:
         except OSError:
             unchanged = False
         if not unchanged:
-            problems.append(f"changed: {name}")
+            problems.append(f"changed: {name!r}")
     return problems
 
 

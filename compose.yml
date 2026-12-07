@@ -11,13 +11,14 @@ services:
       - /tmp
     mem_limit: 512m
     cpus: 1.0
-    ports:
-      - "127.0.0.1:${ML_PORT:?set ML_PORT, the loopback port to serve on}:8080"
+    network_mode: host
+    command: ["media-library", "serve", "--host", "127.0.0.1", "--port", "${ML_PORT:?set ML_PORT, the loopback port to serve on}"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${ML_PORT}/static/app.css', timeout=2)"]
     environment:
       ML_CONFIG: /config/sources.toml
       ML_DB: /data/index.sqlite
       ML_OAUTH2: "false"
-      ML_PUBLISHED_ON_LOOPBACK: "true"
     env_file:
       - path: .env
         required: false
