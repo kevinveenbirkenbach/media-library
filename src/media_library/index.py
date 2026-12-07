@@ -10,6 +10,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 from media_library.collection import PROBLEM_CHARS, metadata_problems
 from media_library.sources import Source
@@ -109,17 +110,27 @@ def connect(db: Path, seconds: float | None = None) -> sqlite3.Connection:
     return connection
 
 
-def build(db: Path, sources: Iterable[Source], wait: bool = False) -> int:
+class Built(NamedTuple):
+    """Args:
+        collections: the number of indexed collections.
+        kept: source name to the error for which that source kept its previous rows.
+    """
+
+    collections: int
+    kept: dict[str, str]
+
+
+def build(db: Path, sources: Iterable[Source], wait: bool = False) -> Built:
     """Args:
         db: SQLite file, replaced in full.
         sources: the configured sources.
         wait: wait for a running build instead of raising BuildRunning.
 
     Returns:
-        The number of indexed collections; a collection.json that cannot be read, is no JSON object, is not UTF-8
-        or fails the schema is skipped with a line on stderr (the first LOG_LIMIT per source). A source whose
-        listing fails, takes longer than SOURCE_SECONDS, holds more than SOURCE_BYTES of paths and metadata in
-        memory or cannot be written keeps its previous rows, and rows of sources no longer configured, or
+        The indexed collections and the kept sources; a collection.json that cannot be read, is no JSON object, is
+        not UTF-8 or fails the schema is skipped with a line on stderr (the first LOG_LIMIT per source). A source
+        whose listing fails, takes longer than SOURCE_SECONDS, holds more than SOURCE_BYTES of paths and metadata
+        in memory or cannot be written keeps its previous rows, and rows of sources no longer configured, or
         configured at another origin, are dropped.
     """
     if not _BUILDING.acquire(blocking=wait):
@@ -129,9 +140,8 @@ def build(db: Path, sources: Iterable[Source], wait: bool = False) -> int:
         connection = connect(db)
         try:
             reconcile(connection, configured)
-            for source in configured:
-                _refresh(connection, source)
-            return connection.execute("SELECT count(*) FROM collections").fetchone()[0]
+            kept = {source.name: error for source in configured if (error := _refresh(connection, source))}
+            return Built(connection.execute("SELECT count(*) FROM collections").fetchone()[0], kept)
         finally:
             connection.close()
     finally:
@@ -150,7 +160,10 @@ def reconcile(connection: sqlite3.Connection, sources: Iterable[Source]) -> None
                 connection.execute("DELETE FROM origins WHERE source = ?", (name,))
 
 
-def _refresh(connection: sqlite3.Connection, source: Source) -> None:
+def _refresh(connection: sqlite3.Connection, source: Source) -> str | None:
+    """Returns:
+        None, or why the source kept its previous rows.
+    """
     try:
         found = list(_checked(source))
         with connection:
@@ -161,6 +174,8 @@ def _refresh(connection: sqlite3.Connection, source: Source) -> None:
         _checkpoint(connection)
     except (OSError, ValueError, http.client.HTTPException, sqlite3.OperationalError) as error:
         print(f"kept the previous rows of {source.name}: {error}", file=sys.stderr)
+        return str(error)
+    return None
 
 
 def _checked(source: Source) -> Iterator[tuple[str, str]]:
@@ -331,16 +346,21 @@ def _ids(connection: sqlite3.Connection, filters: Filters) -> list[int]:
     return [row[0] for row in connection.execute(sql, args)]
 
 
-def _rows(connection: sqlite3.Connection, filters: Filters) -> Iterator[tuple[bytes, dict]]:
+def _rows(connection: sqlite3.Connection, filters: Filters) -> Iterator[tuple[bytes, bytes]]:
+    """Returns:
+        Each row's stored data and its JSON tail (store, path, kind, layout_subject, without the opening brace),
+        until data, tails and separators would exceed SEARCH_BYTES; the first row always comes.
+    """
     size = 0
     for number, row_id in enumerate(_ids(connection, filters)):
         row = connection.execute("SELECT CAST(data AS BLOB) AS data, source, path, kind, subject FROM collections"
                                  " WHERE id = ?", (row_id,)).fetchone()
-        size += len(row["data"])
+        tail = json.dumps({"store": row["source"], "path": row["path"], "kind": row["kind"],
+                           "layout_subject": row["subject"]}, ensure_ascii=False)[1:].encode()
+        size += len(row["data"]) + len(tail) + 1
         if number and size > SEARCH_BYTES:
             return
-        yield row["data"], {"store": row["source"], "path": row["path"], "kind": row["kind"],
-                            "layout_subject": row["subject"]}
+        yield row["data"], tail
 
 
 def search(connection: sqlite3.Connection, filters: Filters) -> list[dict]:
@@ -350,18 +370,21 @@ def search(connection: sqlite3.Connection, filters: Filters) -> list[dict]:
 
     Returns:
         One dict per collection: the collection.json fields plus store (the configured source's name), path,
-        kind and layout_subject (the folder layout's subject); rows stop before their stored data exceeds
-        SEARCH_BYTES of UTF-8, the first row always comes. Raises ValueError for a query above QUERY_TOKENS words.
+        kind and layout_subject (the folder layout's subject); rows stop before their UTF-8 JSON exceeds
+        SEARCH_BYTES, the first row always comes. Raises ValueError for a query above QUERY_TOKENS words.
     """
-    return [{**json.loads(data), **extra} for data, extra in _rows(connection, filters)]
+    return [{**json.loads(data), **json.loads(b"{" + tail)} for data, tail in _rows(connection, filters)]
 
 
 def search_json(connection: sqlite3.Connection, filters: Filters) -> bytes:
     """Returns:
         The rows of search() as one UTF-8 JSON array, built from the stored bytes without parsing or decoding them.
     """
-    rows = []
-    for data, extra in _rows(connection, filters):
-        tail = json.dumps(extra, ensure_ascii=False)[1:].encode()
-        rows.append(data[:-1] + (tail if data == b"{}" else b"," + tail))
-    return b"[" + b",".join(rows) + b"]"
+    answer = bytearray(b"[")
+    for number, (data, tail) in enumerate(_rows(connection, filters)):
+        if number:
+            answer += b","
+        answer += data[:-1]
+        answer += tail if data == b"{}" else b"," + tail
+    answer += b"]"
+    return bytes(answer)

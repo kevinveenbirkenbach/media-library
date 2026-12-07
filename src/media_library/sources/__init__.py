@@ -5,7 +5,6 @@ import json
 import os
 import re
 import socket
-import ssl
 import threading
 import time
 import tomllib
@@ -20,12 +19,12 @@ from typing import Protocol
 
 import defusedxml.ElementTree
 
-from media_library.collection import COLLECTION, METADATA_LIMIT
+from media_library.collection import COLLECTION, METADATA_LIMIT, PROBLEM_CHARS
 from media_library.paths import READ, open_beneath, read_beneath, safe, write_beneath
+from media_library.sources import transport
 
 DAV = "{DAV:}"
 CHUNK = 1 << 20
-READ_SECONDS = 120
 PROGRESS_BYTES = 64 << 10
 PROGRESS_SECONDS = 60
 STREAM_RATE = 64 << 10
@@ -34,74 +33,13 @@ JSON_STRUCTURES = 200_000
 FOLDER_LIMIT = 10_000
 PATH_LIMIT = 4096
 HREF_CHARS = 3 * PATH_LIMIT
+NAMESPACE_CHARS = 256
 CRAWL_BYTES = 16 << 20
 STREAM_SLOTS = 8
 
 
 class SourceBusy(Exception):
     pass
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    # urllib copies the Authorization header to any redirect target, so a redirect from the share would leak the
-    # Basic credentials to another host or to cleartext http; a 3xx answer raises HTTPError instead.
-    def redirect_request(self, *_args, **_kwargs):
-        return None
-
-
-class _Watchdog:
-    def connect(self):
-        self._expired = False
-        self._timer = threading.Timer(READ_SECONDS, self._expire)
-        self._timer.daemon = True
-        self._timer.start()
-        try:
-            super().connect()
-        except BaseException:
-            self._timer.cancel()
-            raise
-
-    def _expire(self):
-        self._expired = True
-        with suppress(OSError, AttributeError):
-            self.sock.shutdown(socket.SHUT_RDWR)
-
-    def getresponse(self):
-        try:
-            response = super().getresponse()
-        finally:
-            self._timer.cancel()
-        if self._expired:
-            response.close()
-            raise TimeoutError(f"answer headers took longer than {READ_SECONDS} s")
-        return response
-
-    def close(self):
-        with suppress(AttributeError):
-            self._timer.cancel()
-        super().close()
-
-
-class _HTTPConnection(_Watchdog, http.client.HTTPConnection):
-    pass
-
-
-class _HTTPSConnection(_Watchdog, http.client.HTTPSConnection):
-    pass
-
-
-class _HTTPHandler(urllib.request.HTTPHandler):
-    def http_open(self, req):
-        return self.do_open(_HTTPConnection, req)
-
-
-class _HTTPSHandler(urllib.request.HTTPSHandler):
-    def https_open(self, req):
-        return self.do_open(_HTTPSConnection, req, context=_TLS)
-
-
-_TLS = ssl.create_default_context()
-_OPENER = urllib.request.build_opener(_NoRedirect, _HTTPHandler, _HTTPSHandler)
 
 
 def _loopback(host: str | None) -> bool:
@@ -159,14 +97,15 @@ class _Crawl:
     held: int = 0
 
     def queue(self, path: str) -> None:
+        at = f"at {path[:PROBLEM_CHARS]!r}"
         if len(path.encode(errors="surrogateescape")) > PATH_LIMIT:
-            raise ValueError(f"source {self.name!r} has a path longer than {PATH_LIMIT} bytes")
+            raise ValueError(f"source {self.name!r} has a path longer than {PATH_LIMIT} bytes {at}")
         self.folders += 1
         self.held += len(path)
         if self.folders > FOLDER_LIMIT:
-            raise ValueError(f"source {self.name!r} has more than {FOLDER_LIMIT} folders")
+            raise ValueError(f"source {self.name!r} has more than {FOLDER_LIMIT} folders, the last {at}")
         if self.held > CRAWL_BYTES:
-            raise ValueError(f"source {self.name!r} queues more than {CRAWL_BYTES} bytes of folder paths")
+            raise ValueError(f"source {self.name!r} queues more than {CRAWL_BYTES} bytes of folder paths {at}")
         self.pending.append(path)
 
     def walk(self, deadline: float) -> Iterator[str]:
@@ -180,13 +119,42 @@ class _Crawl:
             yield path
 
 
+def _read1(response, size: int, seconds: float, late: str) -> bytes:
+    """Returns:
+        response.read1(size); raises TimeoutError(late) once that one call takes longer than seconds, which shuts the
+        answer's socket: a chunked answer that drips its framing keeps a single read1 waiting for as long as it drips.
+    """
+    expired = threading.Event()
+
+    def expire() -> None:
+        expired.set()
+        with suppress(OSError, AttributeError):
+            response.answer_socket.shutdown(socket.SHUT_RDWR)
+
+    timer = threading.Timer(seconds, expire)
+    timer.daemon = True
+    timer.start()
+    try:
+        block = response.read1(size)
+    except (OSError, http.client.HTTPException):
+        if not expired.is_set():
+            raise
+    finally:
+        timer.cancel()
+    if expired.is_set():
+        raise TimeoutError(late)
+    return block
+
+
 def _capped(response, limit: int) -> bytes:
-    deadline = time.monotonic() + READ_SECONDS
+    deadline = time.monotonic() + transport.READ_SECONDS
+    late = f"answer took longer than {transport.READ_SECONDS} s"
     data = bytearray()
     while len(data) <= limit:
-        if time.monotonic() > deadline:
-            raise TimeoutError(f"answer took longer than {READ_SECONDS} s")
-        block = response.read1(min(CHUNK, limit + 1 - len(data)))
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError(late)
+        block = _read1(response, min(CHUNK, limit + 1 - len(data)), left, late)
         if not block:
             break
         data += block
@@ -241,16 +209,10 @@ def hold(chunks: Iterator[bytes], status: int, headers: dict[str, str], release:
     """Args:
         chunks: a generator of the bytes to send.
         status, headers: as in Body.
-        release: runs once, at the first close or when chunks is collected.
+        release: runs once, at the first close or when chunks is collected; the first close also drops the
+            finalizer, so a release that references chunks keeps them alive only until then.
     """
-    gate = threading.Lock()
-
-    def close() -> None:
-        if gate.acquire(blocking=False):
-            release()
-
-    weakref.finalize(chunks, close)
-    return Body(chunks, status, headers, close)
+    return Body(chunks, status, headers, weakref.finalize(chunks, release))
 
 
 def _slotted(slots: threading.BoundedSemaphore, name: str,
@@ -273,14 +235,15 @@ def _slotted(slots: threading.BoundedSemaphore, name: str,
 
 
 def _paced(response) -> Iterator[bytes]:
+    slow = f"download sent less than {PROGRESS_BYTES} bytes in {PROGRESS_SECONDS} s"
     with response:
         start, received = time.monotonic(), 0
-        while block := response.read1(CHUNK):
+        while block := _read1(response, CHUNK, PROGRESS_SECONDS, slow):
             received += len(block)
             now = time.monotonic()
             if now - start > PROGRESS_SECONDS:
                 if received < PROGRESS_BYTES:
-                    raise TimeoutError(f"download sent less than {PROGRESS_BYTES} bytes in {PROGRESS_SECONDS} s")
+                    raise TimeoutError(slow)
                 start, received = now, 0
             yield block
 
@@ -379,7 +342,7 @@ class WebDavSource:
             data=data, method=method,
             headers={"Authorization": f"Basic {token}", **(headers or {})},
         )
-        return _OPENER.open(outgoing, timeout=60)
+        return transport.OPENER.open(outgoing, timeout=60)
 
     def _listing(self, folder: str) -> set[tuple[str, bool]]:
         """Returns:
@@ -388,7 +351,7 @@ class WebDavSource:
         with self._request("PROPFIND", folder, headers={"Depth": "1"}) as response:
             body = _capped(response, METADATA_LIMIT)
         try:
-            tree = defusedxml.ElementTree.fromstring(body)
+            tree = self._xml(body, folder)
         except defusedxml.ElementTree.ParseError as error:
             raise ValueError(f"source {self.name!r}: listing of {folder!r} is no XML: {error}") from error
         if tree.tag != f"{DAV}multistatus":
@@ -411,6 +374,21 @@ class WebDavSource:
                 kind = entry.find(f"{DAV}propstat/{DAV}prop/{DAV}resourcetype/{DAV}collection")
                 children.add((path, kind is not None))
         return children
+
+    def _xml(self, body: bytes, folder: str):
+        parser = defusedxml.ElementTree.DefusedXMLParser()
+        declared = parser.parser.StartNamespaceDeclHandler
+
+        def declare(prefix, uri):
+            if len(uri or "") > NAMESPACE_CHARS:
+                raise ValueError(f"source {self.name!r}: listing of {folder!r} declares a namespace above "
+                                 f"{NAMESPACE_CHARS} characters")
+            if declared is not None:
+                declared(prefix, uri)
+
+        parser.parser.StartNamespaceDeclHandler = declare
+        parser.feed(body)
+        return parser.close()
 
     def collections(self, deadline: float) -> Iterator[tuple[str, dict | None]]:
         crawl = _Crawl(self.name)

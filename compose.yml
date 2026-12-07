@@ -1,6 +1,9 @@
 services:
   app:
-    build: .
+    build:
+      context: .
+      args:
+        APP_UID: ${ML_UID:?set ML_UID, the UID the app runs as and the library folder grants write access}
     image: media-library:local
     restart: unless-stopped
     read_only: true

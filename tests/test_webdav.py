@@ -14,6 +14,7 @@ import pytest
 from wsgidav.wsgidav_app import WsgiDAVApp
 
 from media_library import collection, index, sources
+from media_library.sources import transport
 
 TOKEN, PASSWORD = "share-token", "share-password"
 
@@ -67,7 +68,7 @@ def test_webdav_source_indexes_reads_and_writes(dav, tmp_path):
     assert (part.status, part.headers["Content-Range"], b"".join(part.chunks)) == (206, "bytes 1-2/3", b"ng")
 
     db = tmp_path / "index.sqlite"
-    assert index.build(db, [source]) == 1
+    assert index.build(db, [source]) == (1, {})
     found = index.search(index.connect(db), index.Filters("lake"))
     assert [(row["store"], row["source"]) for row in found] == [("cloud", "t")]
 
@@ -187,7 +188,7 @@ def test_webdav_crawl_stops_at_its_deadline_between_listings(monkeypatch):
 def test_webdav_answer_slower_than_the_deadline_is_refused(monkeypatch):
     source = sources.WebDavSource("cloud", "https://cloud.example.org/dav/", TOKEN, PASSWORD)
     monkeypatch.setattr(source, "_request", lambda *_args, **_kwargs: Listing(multistatus(["/dav/"])))
-    monkeypatch.setattr(sources, "READ_SECONDS", -1)
+    monkeypatch.setattr(transport, "READ_SECONDS", -1)
     with pytest.raises(TimeoutError):
         source._listing("")
 
@@ -199,14 +200,19 @@ def test_webdav_listing_that_is_no_xml_is_a_failed_listing(monkeypatch):
         source._listing("")
 
 
-def test_webdav_answer_headers_slower_than_the_deadline_are_refused(monkeypatch):
+@contextlib.contextmanager
+def dripping(head):
+    """Args:
+        head: bytes the share answers with before it sends one more byte every 0.05 s for up to 15 s.
+    """
     stop = threading.Event()
 
     class Drip(socketserver.BaseRequestHandler):
         def handle(self):
             ends = time.monotonic() + 15
             with contextlib.suppress(OSError):
-                self.request.sendall(b"HTTP/1.1 200 OK\r\nX-Drip: ")
+                self.request.recv(65536)
+                self.request.sendall(head)
                 while not stop.is_set() and time.monotonic() < ends:
                     self.request.sendall(b"a")
                     time.sleep(0.05)
@@ -214,17 +220,39 @@ def test_webdav_answer_headers_slower_than_the_deadline_are_refused(monkeypatch)
     server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Drip)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    monkeypatch.setattr(sources, "READ_SECONDS", 0.5)
-    source = sources.WebDavSource("cloud", f"http://127.0.0.1:{server.server_address[1]}/dav/", TOKEN, PASSWORD)
-    started = time.monotonic()
     try:
-        with pytest.raises(OSError):
-            source.read("a.png")
-        assert time.monotonic() - started < 10
+        yield sources.WebDavSource("cloud", f"http://127.0.0.1:{server.server_address[1]}/dav/", TOKEN, PASSWORD)
     finally:
         stop.set()
         server.shutdown()
         server.server_close()
+
+
+def test_webdav_answer_headers_slower_than_the_deadline_are_refused(monkeypatch):
+    monkeypatch.setattr(transport, "READ_SECONDS", 0.5)
+    started = time.monotonic()
+    with dripping(b"HTTP/1.1 200 OK\r\nX-Drip: ") as source, pytest.raises(OSError):
+        source.read("a.png")
+    assert time.monotonic() - started < 10
+
+
+@pytest.mark.parametrize("read", [lambda source: source.read("collection.json"),
+                                  lambda source: next(source.stream("a.png", None).chunks)])
+def test_webdav_answer_that_drips_its_chunk_framing_ends_at_its_deadline(monkeypatch, read):
+    monkeypatch.setattr(transport, "READ_SECONDS", 0.5)
+    monkeypatch.setattr(sources, "PROGRESS_SECONDS", 0.5)
+    started = time.monotonic()
+    with dripping(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;") as source, pytest.raises(TimeoutError):
+        read(source)
+    assert time.monotonic() - started < 5
+
+
+def test_webdav_listing_with_an_overlong_namespace_is_a_failed_listing(monkeypatch):
+    body = ('<d:multistatus xmlns:d="DAV:" xmlns="' + "u" * (sources.NAMESPACE_CHARS + 1) + '"><b/></d:multistatus>')
+    source = sources.WebDavSource("cloud", "https://cloud.example.org/dav/", TOKEN, PASSWORD)
+    monkeypatch.setattr(source, "_request", lambda *_args, **_kwargs: Listing(body.encode()))
+    with pytest.raises(ValueError, match="namespace above"):
+        source._listing("")
 
 
 def test_webdav_forwards_only_a_single_byte_range_and_hides_the_token(monkeypatch):

@@ -7,6 +7,7 @@ http_port: "{{ lookup('config', application_id, 'services.media-library.ports.lo
 MEDIA_LIBRARY_CONTAINER: "{{ lookup('config', application_id, 'services.media-library.name') }}"
 MEDIA_LIBRARY_SOURCES: "{{ lookup('config', application_id, 'services.media-library.sources') }}"
 MEDIA_LIBRARY_LIBRARY_PATH: "{{ lookup('config', application_id, 'services.media-library.library_path') }}"
+MEDIA_LIBRARY_UID: "{{ lookup('config', application_id, 'services.media-library.uid') }}"
 MEDIA_LIBRARY_WEBDAV_CREDENTIALS: "{{ lookup('config', application_id, 'secrets.credentials.webdav') }}"
 MEDIA_LIBRARY_SSO_PROXY_HEADER: "X-Infinito-Sso-Proxy"
 MEDIA_LIBRARY_SSO_PROXY_SECRET: "{{ lookup('config', application_id, 'secrets.credentials.sso_proxy_secret') }}"

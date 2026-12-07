@@ -38,8 +38,9 @@ def _seal(args: argparse.Namespace) -> int:
 
 
 def _index(args: argparse.Namespace) -> int:
-    print(index.build(args.db, sources.load(args.config)))
-    return 0
+    built = index.build(args.db, sources.load(args.config))
+    print(built.collections)
+    return 1 if built.kept else 0
 
 
 def _search(args: argparse.Namespace) -> int:
@@ -105,7 +106,7 @@ def main(argv: list[str] | None = None) -> int:
         argv: command line without the program name; None reads sys.argv.
 
     Returns:
-        0 on success, 1 when a collection is invalid.
+        0 on success, 1 when a collection is invalid or a source kept its previous rows.
     """
     args = _parser().parse_args(argv)
     return args.run(args)

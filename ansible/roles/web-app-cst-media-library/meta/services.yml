@@ -11,6 +11,7 @@ media-library:
   bond: 1
   enabled: true
   shared: true
+  replicas: 1 # nocheck: single-replica  index, build lock and edit lock live in one process; a second task serves a diverging index and loses edits
   name: media-library
   image: ghcr.io/kevinveenbirkenbach/media-library
   version: "{{ lookup('role_version', 'web-app-cst-media-library') }}"
@@ -37,6 +38,7 @@ media-library:
     - web-app-keycloak
   lifecycle: pre-alpha
   library_path: ""
+  uid: 10001
   sources: []
 sso:
   bond: 1

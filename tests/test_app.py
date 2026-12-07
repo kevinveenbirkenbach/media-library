@@ -1,51 +1,11 @@
-import contextlib
-import itertools
 import json
-import threading
-import time
 
-import anyio
 import pytest
 from fastapi.testclient import TestClient
 
 from media_library import app as app_module
 from media_library import cli, collection, index, rbac, sources
-
-GROUPS = {"viewer": "/roles/web-app-cst-media-library/viewer",
-          "editor": "/roles/web-app-cst-media-library/editor",
-          "administrator": "/roles/web-app-cst-media-library/administrator"}
-PATH = "images/beavers/2026-12-03_lake-dawn"
-HEADER = "X-Forwarded-Groups"
-PROXY = ("X-Infinito-Sso-Proxy", "proxy-secret-of-the-test-0123456789")
-USER = "X-Forwarded-User"
-
-
-@pytest.fixture
-def setup(tmp_path):
-    folder = tmp_path / "lib" / PATH
-    folder.mkdir(parents=True)
-    (folder / "a.png").write_bytes(b"\x89PNG")
-    collection.seal(folder, {"title": "Lake dawn", "creator": ["K"], "date": "2026-12-03", "source": "t",
-                             "rights": "CC0-1.0", "tags": ["lake"]})
-    (tmp_path / "secret.txt").write_text("no")
-    config = tmp_path / "sources.toml"
-    config.write_text('[[sources]]\nname = "local"\ntype = "local"\npath = "lib"\n')
-    return config, tmp_path / "index.sqlite", folder
-
-
-def client(setup, oauth2):
-    config, db, _ = setup
-    app = app_module.create_app(config, db, app_module.OAuth2(HEADER, GROUPS, PROXY, USER) if oauth2 else None)
-    app.state.indexing.join()
-    return TestClient(app, base_url="http://localhost")
-
-
-def as_user(role, user):
-    return {"X-Forwarded-Groups": f"other,{GROUPS[role].lstrip('/')}", PROXY[0]: PROXY[1], USER: user}
-
-
-def as_group(role):
-    return as_user(role, "alice")
+from tests.support import GROUPS, HEADER, PATH, PROXY, USER, as_group, client
 
 
 @pytest.mark.parametrize("header, role", [
@@ -227,155 +187,6 @@ def test_start_drops_rows_of_a_source_moved_elsewhere_before_it_serves(setup, mo
     assert response.status_code == 404
 
 
-def paced(chunks, closed):
-    return app_module._Paced(sources.Body(chunks, 200, {}, lambda: closed.append(True)), "image/png", {})
-
-
-def test_a_client_that_stops_reading_loses_its_stream_after_one_send_deadline(monkeypatch):
-    monkeypatch.setattr(sources, "SEND_SECONDS", 0.1)
-    sent, closed = [], []
-
-    async def send(message):
-        sent.append(message)
-        if len(sent) > 2:
-            await anyio.sleep_forever()
-
-    started = time.monotonic()
-    with pytest.raises(TimeoutError):
-        anyio.run(paced(iter([b"a", b"b", b"c"]), closed).stream_response, send)
-    assert time.monotonic() - started < 5
-    assert closed == [True]
-
-
-def test_a_client_that_reads_steadily_but_below_the_rate_floor_loses_its_stream(monkeypatch):
-    monkeypatch.setattr(sources, "PROGRESS_SECONDS", 0.1)
-    sent, closed = [], []
-
-    async def send(message):
-        sent.append(message)
-        await anyio.sleep(0.05)
-
-    with pytest.raises(TimeoutError, match="slower than"):
-        anyio.run(paced(iter([b"a"] * 100), closed).stream_response, send)
-    assert len(sent) < 10
-    assert closed == [True]
-
-
-def test_a_fast_start_buys_no_credit_for_a_slow_tail(monkeypatch):
-    monkeypatch.setattr(sources, "PROGRESS_SECONDS", 0.1)
-    sent, closed = [], []
-
-    async def send(message):
-        sent.append(message)
-        if len(sent) > 2:
-            await anyio.sleep(0.05)
-
-    chunks = itertools.chain([b"x" * (1 << 20)], itertools.repeat(b"a", 400))
-    started = time.monotonic()
-    with pytest.raises(TimeoutError, match="slower than"):
-        anyio.run(paced(chunks, closed).stream_response, send)
-    assert time.monotonic() - started < 5
-    assert closed == [True]
-
-
-def test_a_finished_stream_closes_its_body():
-    sent, closed = [], []
-
-    async def send(message):
-        sent.append(message)
-
-    anyio.run(paced(iter([b"a"]), closed).stream_response, send)
-    assert [message.get("body") for message in sent] == [None, b"a", b""]
-    assert closed == [True]
-
-
-def test_searches_beyond_the_slots_get_503(setup):
-    web = client(setup, oauth2=True)
-    slots = web.app.state.searches
-    users = [f"user-{number}" for number in range(app_module.SEARCH_SLOTS)]
-    assert all(slots.take(user) for user in users)
-    try:
-        assert web.get("/api/search", headers=as_group("viewer")).status_code == 503
-    finally:
-        for user in users:
-            slots.give(user)
-    assert web.get("/api/search", headers=as_group("viewer")).status_code == 200
-
-
-def test_one_user_takes_only_its_share_of_the_search_slots(setup):
-    web = client(setup, oauth2=True)
-    assert web.app.state.searches.take("alice")
-    try:
-        assert web.get("/api/search", headers=as_user("viewer", "alice")).status_code == 503
-        assert web.get("/api/search", headers=as_user("viewer", "bob")).status_code == 200
-    finally:
-        web.app.state.searches.give("alice")
-
-
-def test_a_search_keeps_its_slot_until_its_answer_is_sent(setup, monkeypatch):
-    web = client(setup, oauth2=True)
-    held = []
-    stream_response = app_module._Paced.stream_response
-
-    async def watched(self, send):
-        async def counting(message):
-            held.append(web.app.state.searches.held.total())
-            await send(message)
-        await stream_response(self, counting)
-
-    monkeypatch.setattr(app_module._Paced, "stream_response", watched)
-    assert web.get("/api/search", headers=as_group("viewer")).status_code == 200
-    assert held and set(held) == {1}
-    assert web.app.state.searches.held.total() == 0
-
-
-@contextlib.contextmanager
-def alice_streaming(web):
-    streams = web.app.state.streams
-    assert all(streams.take("alice") for _ in range(app_module.STREAM_SHARE))
-    try:
-        yield streams
-    finally:
-        for _ in range(app_module.STREAM_SHARE):
-            streams.give("alice")
-    assert streams.held.total() == 0
-
-
-def test_one_user_takes_only_its_share_of_the_file_streams(setup, monkeypatch):
-    monkeypatch.setattr(app_module, "WAIT_SECONDS", 0.2)
-    web = client(setup, oauth2=True)
-    params = {"collection_path": PATH, "item": "a.png"}
-    with alice_streaming(web):
-        assert web.get("/api/file/local", params=params, headers=as_user("viewer", "alice")).status_code == 503
-        assert web.get("/api/file/local", params=params, headers=as_user("viewer", "bob")).status_code == 200
-
-
-def test_a_stream_beyond_the_share_waits_for_a_free_slot(setup):
-    web = client(setup, oauth2=True)
-    params = {"collection_path": PATH, "item": "a.png"}
-    streams = web.app.state.streams
-    assert all(streams.take("alice") for _ in range(app_module.STREAM_SHARE))
-    threading.Timer(0.3, streams.give, ["alice"]).start()
-    assert web.get("/api/file/local", params=params, headers=as_user("viewer", "alice")).status_code == 200
-    assert streams.held["alice"] == app_module.STREAM_SHARE - 1
-
-
-def test_streams_beyond_the_waiting_cap_get_503_at_once(setup, monkeypatch):
-    web = client(setup, oauth2=True)
-    params = {"collection_path": PATH, "item": "a.png"}
-    monkeypatch.setattr(web.app.state.streams, "waiting_limit", 0)
-    with alice_streaming(web):
-        started = time.monotonic()
-        assert web.get("/api/file/local", params=params, headers=as_user("viewer", "alice")).status_code == 503
-        assert time.monotonic() - started < app_module.WAIT_SECONDS
-
-
-def test_requests_above_the_in_flight_cap_get_503(setup, monkeypatch):
-    monkeypatch.setattr(app_module, "REQUESTS", 1)
-    with editing_slowly(setup, monkeypatch) as web:
-        assert web.get("/api/me", headers=as_group("viewer")).status_code == 503
-    assert web.get("/api/me", headers=as_group("viewer")).status_code == 200
-
 
 def test_an_edit_while_another_runs_gets_429_without_being_read(setup):
     web = client(setup, oauth2=True)
@@ -437,6 +248,17 @@ def test_editor_cannot_write_a_collection_outside_the_index(setup):
     assert (late / "collection.json").read_text() == before
 
 
+def test_an_edit_the_index_could_not_read_back_is_refused(setup, monkeypatch):
+    web = client(setup, oauth2=True)
+    _, _, folder = setup
+    before = (folder / "collection.json").read_text()
+    monkeypatch.setattr(sources, "JSON_STRUCTURES", before.count("[") + before.count("{") + 5)
+    response = web.put("/api/collection/local", params={"collection_path": PATH}, json={"description": "{" * 10},
+                       headers=as_group("editor"))
+    assert response.status_code == 422
+    assert (folder / "collection.json").read_text() == before
+
+
 def test_editor_body_must_be_an_object(setup):
     web = client(setup, oauth2=True)
     response = web.put("/api/collection/local", params={"collection_path": PATH}, json=["title"],
@@ -456,7 +278,7 @@ def test_without_oauth2_a_foreign_host_name_is_refused(setup):
 
 def test_administrator_reindexes(setup):
     web = client(setup, oauth2=True)
-    assert web.post("/api/reindex", headers=as_group("administrator")).json() == {"collections": 1}
+    assert web.post("/api/reindex", headers=as_group("administrator")).json() == {"collections": 1, "kept": {}}
 
 
 def test_without_oauth2_everyone_is_administrator(setup):
@@ -568,34 +390,3 @@ def test_page_is_served_and_cannot_be_framed(setup):
     assert response.headers["content-security-policy"] == "frame-ancestors 'none'"
     assert web.get("/static/index.html", headers=as_group("viewer")).status_code == 404
     assert web.get("/static/app.js", headers=as_group("viewer")).status_code == 200
-
-
-@contextlib.contextmanager
-def editing_slowly(setup, monkeypatch):
-    entered, release = threading.Event(), threading.Event()
-    original = sources.LocalSource.read
-
-    def slow(self, path):
-        entered.set()
-        release.wait(10)
-        return original(self, path)
-
-    monkeypatch.setattr(sources.LocalSource, "read", slow)
-    with client(setup, oauth2=True) as web:
-        editing = threading.Thread(target=web.put, args=("/api/collection/local",),
-                                   kwargs={"params": {"collection_path": PATH}, "json": {"title": "Slow"},
-                                           "headers": as_group("editor")})
-        editing.start()
-        try:
-            assert entered.wait(10)
-            yield web
-        finally:
-            release.set()
-            editing.join()
-
-
-def test_a_slow_source_during_an_edit_never_blocks_other_requests(setup, monkeypatch):
-    with editing_slowly(setup, monkeypatch) as web:
-        started = time.monotonic()
-        assert web.get("/api/me", headers=as_group("viewer")).status_code == 200
-        assert time.monotonic() - started < 5

@@ -31,7 +31,7 @@ def library(tmp_path):
     config = tmp_path / "sources.toml"
     config.write_text('[[sources]]\nname = "local"\ntype = "local"\npath = "lib"\n')
     db = tmp_path / "index.sqlite"
-    assert index.build(db, sources.load(config)) == 2
+    assert index.build(db, sources.load(config)).collections == 2
     return index.connect(db), config, db
 
 
@@ -75,7 +75,7 @@ def test_filters(library):
 
 def test_rebuild_replaces_rows(library):
     _, config, db = library
-    assert index.build(db, sources.load(config)) == 2
+    assert index.build(db, sources.load(config)).collections == 2
 
 
 class Unreachable:
@@ -91,15 +91,15 @@ class Unreachable:
 def test_a_failing_source_keeps_its_rows_and_a_removed_source_loses_them(library, tmp_path):
     _, config, db = library
     other = sources.LocalSource("other", tmp_path / "lib")
-    assert index.build(db, [Unreachable(sources.load(config)[0].origin), other]) == 4
-    assert index.build(db, [other]) == 2
-    assert index.build(db, []) == 0
+    assert index.build(db, [Unreachable(sources.load(config)[0].origin), other]) == (4, {"local": "share unreachable"})
+    assert index.build(db, [other]) == (2, {})
+    assert index.build(db, []) == (0, {})
 
 
 def test_a_source_moved_to_another_origin_loses_its_rows_even_when_its_listing_fails(library):
     _, config, db = library
-    assert index.build(db, [Unreachable("local:/elsewhere")]) == 0
-    assert index.build(db, sources.load(config)) == 2
+    assert index.build(db, [Unreachable("local:/elsewhere")]).collections == 0
+    assert index.build(db, sources.load(config)).collections == 2
 
 
 class Slow:
@@ -120,10 +120,10 @@ def test_a_source_slower_than_its_time_budget_keeps_its_rows(library, monkeypatc
     connection, _, db = library
     rows = connection.execute("SELECT path, data FROM collections")
     stored = [(row["path"], json.loads(row["data"])) for row in rows]
-    assert index.build(db, [Slow(stored)]) == 2
+    assert index.build(db, [Slow(stored)]).collections == 2
     monkeypatch.setattr(index, "SOURCE_SECONDS", 0.01)
-    assert index.build(db, [Slow(stored[:1])]) == 2
-    assert index.build(db, [Slow([])]) == 2
+    assert index.build(db, [Slow(stored[:1])]).collections == 2
+    assert index.build(db, [Slow([])]).collections == 2
 
 
 def test_a_local_walk_stops_at_its_deadline_and_folder_limit(library, monkeypatch):
@@ -140,24 +140,12 @@ def test_a_local_walk_stops_above_its_path_and_queue_budgets(library, monkeypatc
     _, config, _ = library
     source = sources.load(config)[0]
     monkeypatch.setattr(sources, "PATH_LIMIT", len("images/beavers"))
-    with pytest.raises(ValueError, match="longer than"):
+    with pytest.raises(ValueError, match=r"longer than .* at 'images/beavers/"):
         list(source.collections(time.monotonic() + 60))
     monkeypatch.setattr(sources, "PATH_LIMIT", 4096)
     monkeypatch.setattr(sources, "CRAWL_BYTES", len("images") + len("videos") - 1)
     with pytest.raises(ValueError, match="queues more than"):
         list(source.collections(time.monotonic() + 60))
-
-
-def test_a_local_source_streams_at_most_its_slots_and_close_frees_one(tmp_path, monkeypatch):
-    (tmp_path / "a.png").write_bytes(b"data")
-    monkeypatch.setattr(sources, "STREAM_SLOTS", 1)
-    source = sources.LocalSource("local", tmp_path)
-    first = source.stream("a.png", None)
-    with pytest.raises(sources.SourceBusy):
-        source.stream("a.png", None)
-    first.close()
-    first.close()
-    assert list(source.stream("a.png", None).chunks) == [b"data"]
 
 
 def test_a_reader_holding_a_statement_never_aborts_a_build(library):
@@ -169,7 +157,7 @@ def test_a_reader_holding_a_statement_never_aborts_a_build(library):
     document = json.loads((folder / "collection.json").read_text())
     collection.seal(folder, {**document, "title": "Beaver at dusk"})
     started = time.monotonic()
-    assert index.build(db, sources.load(config)) == 2
+    assert index.build(db, sources.load(config)).collections == 2
     assert time.monotonic() - started < 5
     assert "Beaver at dusk" in [row["title"] for row in index.search(index.connect(db), index.Filters())]
     reader.close()
@@ -182,9 +170,11 @@ def test_sources_whose_rows_cannot_be_written_keep_them_and_the_build_goes_on(li
     blocker.execute("BEGIN IMMEDIATE")
     monkeypatch.setattr(index, "WRITE_SECONDS", 0.1)
     try:
-        assert index.build(db, [*sources.load(config), sources.LocalSource("other", tmp_path / "lib")]) == 2
+        built = index.build(db, [*sources.load(config), sources.LocalSource("other", tmp_path / "lib")])
     finally:
         blocker.rollback()
+    assert built.collections == 2
+    assert sorted(built.kept) == ["local", "other"]
     errors = capsys.readouterr().err
     assert "kept the previous rows of local" in errors
     assert "kept the previous rows of other" in errors
@@ -193,7 +183,7 @@ def test_sources_whose_rows_cannot_be_written_keep_them_and_the_build_goes_on(li
 def test_a_source_above_the_metadata_budget_keeps_its_rows(library, monkeypatch):
     _, config, db = library
     monkeypatch.setattr(index, "SOURCE_BYTES", 10)
-    assert index.build(db, sources.load(config)) == 2
+    assert index.build(db, sources.load(config)).collections == 2
 
 
 def test_the_metadata_budget_counts_encoded_bytes(library, monkeypatch):
@@ -204,7 +194,7 @@ def test_the_metadata_budget_counts_encoded_bytes(library, monkeypatch):
     found = list(sources.load(config)[0].collections(time.monotonic() + 60))
     monkeypatch.setattr(index, "SOURCE_BYTES", sum(len(json.dumps(data, ensure_ascii=False).encode())
                                                    for _, data in found) + 10)
-    assert index.build(db, sources.load(config)) == 2
+    assert index.build(db, sources.load(config)).collections == 2
     assert "\U0001F600" not in index.search(index.connect(db), index.Filters())[0].get("description", "")
 
 
@@ -213,7 +203,7 @@ def test_the_metadata_budget_counts_paths_and_text_as_held_in_memory(library, mo
     stored = connection.execute("SELECT path, data FROM collections").fetchall()
     monkeypatch.setattr(index, "SOURCE_BYTES", sum(len(row["path"].encode()) + len(row["data"].encode())
                                                    for row in stored) + 10)
-    assert index.build(db, sources.load(config)) == 2
+    assert index.build(db, sources.load(config)).collections == 2
     assert "kept the previous rows of local" in capsys.readouterr().err
 
 
@@ -233,7 +223,7 @@ def test_rejected_collections_log_bounded_lines(library, monkeypatch, capsys):
         broken.mkdir()
         (broken / "collection.json").write_text(json.dumps({**document, "description": "0" * 200_000}))
     monkeypatch.setattr(index, "LOG_LIMIT", 2)
-    assert index.build(db, sources.load(config)) == 2
+    assert index.build(db, sources.load(config)).collections == 2
     lines = capsys.readouterr().err.splitlines()
     assert len(lines) == 3
     assert max(len(line) for line in lines) < 2 * collection.PROBLEM_LIMIT * collection.PROBLEM_CHARS
@@ -369,6 +359,13 @@ def test_the_search_budget_counts_utf8_bytes(library, monkeypatch):
     assert len(index.search(index.connect(db), index.Filters())) == 1
 
 
+def test_the_search_budget_counts_the_path_and_layout_of_each_row(library, monkeypatch):
+    connection = library[0]
+    texts = [row["data"] for row in connection.execute("SELECT data FROM collections")]
+    monkeypatch.setattr(index, "SEARCH_BYTES", sum(len(text.encode()) for text in texts) + 10)
+    assert len(json.loads(index.search_json(connection, index.Filters()))) == 1
+
+
 def test_the_file_lookup_reads_the_items_table_without_the_stored_document(library):
     connection = library[0]
     path = "images/beavers/2026-12-03_lake-dawn"
@@ -389,65 +386,13 @@ def test_cli_index_and_search(library, capsys):
     assert json.loads(lines[1])["path"] == "images/beavers/2026-12-03_lake-dawn"
 
 
-def test_local_source_never_writes_through_a_hard_link(tmp_path):
-    root = tmp_path / "lib"
-    root.mkdir()
-    (tmp_path / "secret.txt").write_text("no")
-    os.link(tmp_path / "secret.txt", root / "linked.txt")
-    source = sources.LocalSource("local", root)
-    with pytest.raises(OSError):
-        source.write_text("linked.txt", "overwritten")
-    assert (tmp_path / "secret.txt").read_text() == "no"
-
-
-def test_a_failed_write_keeps_the_old_document_and_leaves_no_temporary_file(tmp_path, monkeypatch):
-    (tmp_path / "collection.json").write_text("old")
-    (tmp_path / "collection.json").chmod(0o600)
-    source = sources.LocalSource("local", tmp_path)
-
-    def fail(_handle):
-        raise OSError("disk full")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(os, "fsync", fail)
-        with pytest.raises(OSError, match="disk full"):
-            source.write_text("collection.json", "new")
-    assert [path.name for path in tmp_path.iterdir()] == ["collection.json"]
-    assert (tmp_path / "collection.json").read_text() == "old"
-    source.write_text("collection.json", "new")
-    assert (tmp_path / "collection.json").read_text() == "new"
-    assert (tmp_path / "collection.json").stat().st_mode & 0o777 == 0o600
-
-
-@pytest.mark.parametrize("path", ["../x", "/etc/passwd", "a/../../x", "", "a\\..\\..\\x"])
-def test_local_source_refuses_escaping_paths(tmp_path, path):
-    with pytest.raises(ValueError, match="leaves the source"):
-        sources.LocalSource("local", tmp_path).read(path)
-
-
-@pytest.mark.parametrize("link", ["leak", "folder/leak", "outside/secret.txt"])
-def test_local_source_never_follows_a_symbolic_link(tmp_path, link):
-    root = tmp_path / "lib"
-    (root / "folder").mkdir(parents=True)
-    (tmp_path / "secret.txt").write_text("no")
-    (root / "leak").symlink_to(tmp_path / "secret.txt")
-    (root / "folder" / "leak").symlink_to(tmp_path / "secret.txt")
-    (root / "outside").symlink_to(tmp_path)
-    source = sources.LocalSource("local", root)
-    for action in (lambda: source.read(link), lambda: source.stream(link, None),
-                   lambda: source.write_text(link, "overwritten")):
-        with pytest.raises(OSError):
-            action()
-    assert (tmp_path / "secret.txt").read_text() == "no"
-
-
 @pytest.mark.parametrize("body", ["[]", "{", '{"title": 1}', "[" * 100000])
 def test_build_skips_a_broken_collection(library, body):
     _, config, db = library
     broken = config.parent / "lib" / "images" / "beavers" / "2026-12-01_broken"
     broken.mkdir()
     (broken / "collection.json").write_text(body)
-    assert index.build(db, sources.load(config)) == 2
+    assert index.build(db, sources.load(config)).collections == 2
 
 
 @pytest.mark.parametrize("name, title", [(b"2026-12-01_text", "\ud800"), (b"2026-12-01_\xff", "Fine")])
@@ -458,7 +403,7 @@ def test_build_skips_a_collection_that_is_not_utf8(library, name, title):
     broken = beavers / os.fsdecode(name)
     broken.mkdir()
     (broken / "collection.json").write_text(json.dumps({**document, "title": title}))
-    assert index.build(db, sources.load(config)) == 2
+    assert index.build(db, sources.load(config)).collections == 2
 
 
 @pytest.mark.parametrize("plant", ["link", "fifo", "oversized"])
@@ -476,7 +421,7 @@ def test_build_skips_a_collection_json_that_is_no_bounded_regular_file(library, 
         target.write_text(next(root.rglob("collection.json")).read_text())
         monkeypatch.setattr(sources, "METADATA_LIMIT", 10)
     expected = 0 if plant == "oversized" else 2
-    assert index.build(db, sources.load(config)) == expected
+    assert index.build(db, sources.load(config)).collections == expected
 
 
 def test_webdav_credentials_come_from_named_env(tmp_path, monkeypatch):

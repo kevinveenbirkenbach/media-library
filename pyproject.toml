@@ -28,7 +28,8 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-media_library = ["schema/*.json", "static/*", "page.html"]
+media_library = ["schema/*.json"]
+"media_library.app" = ["static/*", "page.html"]
 
 [tool.ruff]
 line-length = 120

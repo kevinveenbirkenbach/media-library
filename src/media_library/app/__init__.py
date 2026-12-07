@@ -5,7 +5,6 @@ import os
 import sqlite3
 import threading
 import time
-from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -16,11 +15,13 @@ from pathlib import Path
 import anyio
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import Headers
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from media_library import collection, index, rbac, sources
+from media_library.app import admission
 
 EDITABLE = ("title", "creator", "date", "description", "subject", "tags", "rights")
 # The media type comes from whoever wrote the share, so an HTML or SVG asset must not run script on the app's origin.
@@ -39,78 +40,11 @@ QUERY_SECONDS = 10
 SEARCH_SLOTS = 2
 SEARCH_SHARE = 1
 STREAM_SHARE = 2
-STREAM_WAITING = 32
-WAIT_SECONDS = 10
-POLL_SECONDS = 0.05
 REQUESTS = 100
+USER_REQUESTS = 10
+USER_WAITING = 64
 EDIT_SLOTS = 1
 EDIT_BYTES = 1 << 20
-
-
-class _Shares:
-    def __init__(self, total: int, per_key: int, waiting: int) -> None:
-        """Args:
-            total: slots taken at once over all keys.
-            per_key: slots one key takes at once.
-            waiting: calls of wait() one key has open at once; more get no slot.
-        """
-        self.total, self.per_key, self.waiting_limit = total, per_key, waiting
-        self.held: Counter[str] = Counter()
-        self.waiting: Counter[str] = Counter()
-        self.lock = threading.Lock()
-
-    async def wait(self, key: str, seconds: float) -> bool:
-        with self.lock:
-            if self.waiting[key] >= self.waiting_limit:
-                return False
-            self.waiting[key] += 1
-        try:
-            with anyio.move_on_after(seconds):
-                # Polls instead of a condition: give() also runs in worker threads and weakref finalizers.
-                while not self.take(key):
-                    await anyio.sleep(POLL_SECONDS)
-                return True
-            return False
-        finally:
-            with self.lock:
-                self.waiting[key] -= 1
-                if not self.waiting[key]:
-                    del self.waiting[key]
-
-    def take(self, key: str) -> bool:
-        with self.lock:
-            if self.held.total() >= self.total or self.held[key] >= self.per_key:
-                return False
-            self.held[key] += 1
-            return True
-
-    def give(self, key: str) -> None:
-        with self.lock:
-            self.held[key] -= 1
-            if not self.held[key]:
-                del self.held[key]
-
-
-class _InFlight:
-    def __init__(self, app, limit: int) -> None:
-        """Args:
-            app: the wrapped ASGI application.
-            limit: HTTP requests handled at once, counted from a complete request head; more get 503.
-        """
-        self.app, self.limit, self.active = app, limit, 0
-
-    async def __call__(self, scope, receive, send) -> None:
-        if scope["type"] != "http":
-            await self.app(scope, receive, send)
-            return
-        if self.active >= self.limit:
-            await PlainTextResponse("too many requests at once, try again", status_code=503)(scope, receive, send)
-            return
-        self.active += 1
-        try:
-            await self.app(scope, receive, send)
-        finally:
-            self.active -= 1
 
 
 @dataclass(frozen=True)
@@ -160,7 +94,8 @@ class OAuth2:
         proxy: header name and secret the reverse proxy sends with every request; a request without the matching
             secret gets no role.
         user_header: the request header the reverse proxy sets to the signed-in user (Infinito.Nexus:
-            X-Forwarded-User); it keys the per-user shares of searches (SEARCH_SHARE) and file streams (STREAM_SHARE).
+            X-Forwarded-User); it keys the per-user shares of requests (USER_REQUESTS), searches (SEARCH_SHARE) and
+            file streams (STREAM_SHARE).
     """
 
     groups_header: str
@@ -212,6 +147,19 @@ def _identity(oauth2: OAuth2 | None) -> Callable[[Request], str]:
     def who(request: Request) -> str:
         return "local" if oauth2 is None else request.headers.get(oauth2.user_header, "")
     return who
+
+
+def _admission(oauth2: OAuth2 | None) -> Callable[[dict], str]:
+    def key(scope: dict) -> str:
+        if oauth2 is None:
+            return "local"
+        headers = Headers(scope=scope)
+        header, secret = oauth2.proxy
+        if hmac.compare_digest(headers.get(header, "").encode(), secret.encode()):
+            return "user:" + headers.get(oauth2.user_header, "")
+        client = scope.get("client")
+        return "peer:" + (client[0] if client is not None else "")
+    return key
 
 
 def _source_of(by_name: dict[str, sources.Source], name: str) -> sources.Source:
@@ -311,7 +259,7 @@ def _file_route(app: FastAPI, wiring: Wiring) -> None:
         path = f"{collection_path}/{item}" if collection_path else item
         media_type, headers = _file_headers(stored)
         user = wiring.who(request)
-        if not await app.state.streams.wait(user, WAIT_SECONDS):
+        if not await app.state.streams.wait(user, admission.WAIT_SECONDS):
             raise HTTPException(503, f"you already stream {STREAM_SHARE} files, try again")
         try:
             with anyio.CancelScope(shield=True):
@@ -319,10 +267,11 @@ def _file_route(app: FastAPI, wiring: Wiring) -> None:
         except BaseException:
             app.state.streams.give(user)
             raise
+        close = body.close
 
         def release() -> None:
             try:
-                body.close()
+                close()
             finally:
                 app.state.streams.give(user)
 
@@ -365,6 +314,9 @@ def _apply_edit(wiring: Wiring, handle: sqlite3.Connection, source: str, collect
         text = json.dumps(updated, indent=2, ensure_ascii=False) + "\n"
         if len(text.encode()) > collection.METADATA_LIMIT:
             raise HTTPException(413, f"{collection.COLLECTION} would exceed {collection.METADATA_LIMIT} bytes")
+        if sources.parse(text.encode()) is None:
+            raise HTTPException(422, f"{collection.COLLECTION} would hold more than {sources.JSON_STRUCTURES} "
+                                     "brackets, which the index cannot read back")
         target.write_text(path, text)
         index.upsert(handle, source, collection_path, updated)
     return updated
@@ -401,7 +353,7 @@ def _write_routes(app: FastAPI, wiring: Wiring) -> None:
     @app.post("/api/reindex", dependencies=OWN_SITE)
     def reindex(_: str = Depends(wiring.need("administrator"))):
         try:
-            return {"collections": index.build(wiring.db, wiring.by_name.values())}
+            return index.build(wiring.db, wiring.by_name.values())._asdict()
         except index.BuildRunning as error:
             raise HTTPException(409, str(error)) from error
 
@@ -430,17 +382,18 @@ def create_app(config: Path, db: Path, oauth2: OAuth2 | None) -> FastAPI:
     app = FastAPI(title="Media Library", docs_url=None, redoc_url=None, openapi_url=None,
                   max_body_size=collection.METADATA_LIMIT)
     app.state.indexing = indexing
-    app.state.searches = _Shares(SEARCH_SLOTS, SEARCH_SHARE, 0)
-    app.state.streams = _Shares(REQUESTS, STREAM_SHARE, STREAM_WAITING)
+    app.state.searches = admission.Shares(SEARCH_SLOTS, SEARCH_SHARE, 0)
+    app.state.streams = admission.Shares(REQUESTS, STREAM_SHARE, USER_REQUESTS)
     app.state.edits = threading.BoundedSemaphore(EDIT_SLOTS)
+    app.state.admission = admission.Shares(REQUESTS, REQUESTS if oauth2 is None else USER_REQUESTS, USER_WAITING)
     if oauth2 is None:
         # Every caller is administrator here, so a DNS-rebinding page must not reach the app under a foreign host name.
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=LOOPBACK_HOSTS)
-    app.add_middleware(_InFlight, limit=REQUESTS)
-    app.mount("/static", StaticFiles(directory=str(files("media_library").joinpath("static"))), name="static")
+    app.add_middleware(admission.InFlight, shares=app.state.admission, key=_admission(oauth2))
+    app.mount("/static", StaticFiles(directory=str(files("media_library.app").joinpath("static"))), name="static")
     wiring = Wiring(db, by_name, _guard(oauth2), _connector(db, None), _connector(db, QUERY_SECONDS),
                     _identity(oauth2))
-    _read_routes(app, files("media_library").joinpath("page.html"), oauth2 is not None, wiring)
+    _read_routes(app, files("media_library.app").joinpath("page.html"), oauth2 is not None, wiring)
     _file_route(app, wiring)
     _write_routes(app, wiring)
     return app

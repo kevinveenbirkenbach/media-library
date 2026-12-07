@@ -8,6 +8,8 @@
     build:
       context: "{{ compose_repository_path }}"
       dockerfile: Dockerfile
+      args:
+        APP_UID: "{{ MEDIA_LIBRARY_UID }}"
     {{ lookup('compose_only', 'container_name', MEDIA_LIBRARY_CONTAINER) }}
     {{ lookup('container_volumes', service_name) | indent(4) }}
     {{ lookup('container_ports', ['media-library', 'http', DOCKER_BIND_HOST]) | indent(4) }}

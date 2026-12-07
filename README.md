@@ -49,23 +49,38 @@ Raster images, video and audio open in the browser; every other file, SVG includ
 `/api` request is refused (403) when the browser marks it as coming from another site (`Sec-Fetch-Site`), and files
 carry `Cross-Origin-Resource-Policy: same-origin`.
 
-Load limits: at most 100 requests at once (503 above); two searches run at once and one per user (503 above), a query
-holds at most 1024 characters and 16 words (422 above); one edit at a time (another gets 429, one during an index
-rebuild 503) with a body of at most 1 MiB (413 above); each source streams at most 8 files at once (503 above) and each user 2;
-up to 32 more downloads of a user wait up to 10 s for one of its two to end (503 after that or above 32). A search answer or download ends when the client reads slower than 64 KiB/s over any minute or one
-1 MiB block takes longer than 16 s. A `collection.json` with more than 200 000 brackets is skipped.
+Load limits: at most 100 requests at once and 10 per user (a request without the proxy secret counts per client
+address); up to 64 more of a user wait up to 10 s for a slot (503 after that or above 64). Two searches run at once
+and one per user (503 above), a query holds at most 1024 characters and 16 words (422 above); one edit at a time
+(another gets 429, one during an index rebuild 503) with a body of at most 1 MiB (413 above); each source streams at
+most 8 files at once (503 above) and each user 2, its further downloads wait up to 10 s for one of them to end. Every
+message of an answer must leave within 16 s, and a search answer or download ends when the client reads slower than
+64 KiB/s over any minute. A WebDAV answer must arrive within 120 s and a download must send 64 KiB per minute, each
+read included. A `collection.json` with more than 200 000 brackets is skipped, and an edit that would write one gets
+422. A source whose listing fails or exceeds a budget keeps its previous rows; `POST /api/reindex` answers
+`{"collections": N, "kept": {source: reason}}` and `media-library index` exits 1 for such a source.
 
-An edit replaces `collection.json` by writing a new file beside it and renaming it over the old one, so the app's user
-(`nobody` in the image) needs write permission on each collection folder, not only on the file.
+The image runs as the UID and GID of its required build arg `APP_UID` (local compose: `ML_UID`; Infinito.Nexus role:
+`services.media-library.uid`, 10001). An edit replaces `collection.json` by writing a new file beside it and renaming
+it over the old one, so that UID needs write permission on each collection folder, not only on the file. Grant it to
+that UID alone, for example `setfacl -R -m u:<uid>:rwX,d:u:<uid>:rwX <library>`, never with `chmod o+w`: write
+permission on a folder lets its holder replace or delete every file in it. An index volume written under another UID
+is not writable for the new one: remove it once, the index rebuilds at start.
+
+The index, its build lock and the edit lock live in one process, so the app runs as one replica.
 
 ### Local with Docker Compose
 
 ```bash
 cp sources.example.toml sources.toml   # keep the local source at /library
-ML_PORT=8080 ML_LIBRARY=/path/to/library docker compose up --build
+ML_PORT=8080 ML_UID=10001 ML_LIBRARY=/path/to/library docker compose up --build
 ```
 
-The app listens on `127.0.0.1:$ML_PORT`. WebDAV credentials go into `.env` (git-ignored).
+The app listens on `127.0.0.1:$ML_PORT`. WebDAV credentials go into `.env` (git-ignored). Every request is
+`administrator` here, and inside the container the app listens on all addresses, so only Docker's `127.0.0.1` publish
+keeps other hosts out: Docker Engine before 28.0 lets a host that routes to the container network reach the
+container's port directly. Use Docker Engine 28.0 or later, or drop forwarded traffic to Docker networks in the host
+firewall.
 
 ## Development
 
