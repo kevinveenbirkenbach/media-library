@@ -13,7 +13,7 @@ def role_for(header: str | None, groups: dict[str, str]) -> str | None:
     Returns:
         The highest role whose group the user is in, or None.
     """
-    member = {_norm(group) for group in (header or "").split(",") if group.strip()}
+    member = {group for group in map(_norm, (header or "").split(",")) if group}
     granted = [role for role in ROLES if role in groups and _norm(groups[role]) in member]
     return granted[-1] if granted else None
 

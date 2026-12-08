@@ -9,8 +9,6 @@ READ_SECONDS = 120
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    # urllib copies the Authorization header to any redirect target, so a redirect from the share would leak the
-    # Basic credentials to another host or to cleartext http; a 3xx answer raises HTTPError instead.
     def redirect_request(self, *_args, **_kwargs):
         return None
 

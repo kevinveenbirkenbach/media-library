@@ -78,8 +78,6 @@ def _wal_size(path: str) -> int:
 
 def _checkpoint(connection: sqlite3.Connection) -> None:
     path = connection.execute("PRAGMA database_list").fetchone()[2]
-    # TRUNCATE waits for every reader through the busy handler; with timeout 0 it checkpoints what it can, like PASSIVE.
-    # Readers that overlap every commit would then keep the log from ever resetting, so past WAL_BYTES it waits.
     checkpoint = sqlite3.connect(path, timeout=WRITE_SECONDS if _wal_size(path) > WAL_BYTES else 0)
     try:
         checkpoint.execute(WAL_LIMIT)

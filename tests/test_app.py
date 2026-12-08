@@ -18,6 +18,11 @@ def test_role_for(header, role):
     assert rbac.role_for(header, GROUPS) == role
 
 
+@pytest.mark.parametrize("header", ["/", " / ", "/,/"])
+def test_a_group_path_that_normalises_to_nothing_grants_no_role(header):
+    assert rbac.role_for(header, {**GROUPS, "administrator": "/"}) is None
+
+
 def test_viewer_searches_previews_and_cannot_write(setup):
     web = client(setup, oauth2=True)
     headers = as_group("viewer")

@@ -25,7 +25,6 @@ from media_library import collection, index, rbac, sources
 from media_library.app import admission
 
 EDITABLE = ("title", "creator", "date", "description", "subject", "tags", "rights")
-# The media type comes from whoever wrote the share, so an HTML or SVG asset must not run script on the app's origin.
 UNTRUSTED_FILE = {"Content-Security-Policy": "sandbox", "X-Content-Type-Options": "nosniff",
                   "Cross-Origin-Resource-Policy": "same-origin", "X-Accel-Buffering": "no"}
 INLINE = frozenset({
@@ -233,16 +232,17 @@ class _Paced(StreamingResponse):
     async def stream_response(self, send) -> None:
         try:
             await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
-            window, sent = time.monotonic(), 0
+            sending, sent = 0.0, 0
             async for chunk in self.body_iterator:
+                started = time.monotonic()
                 with anyio.fail_after(sources.SEND_SECONDS):
                     await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                sending += time.monotonic() - started
                 sent += len(chunk)
-                elapsed = time.monotonic() - window
-                if elapsed > sources.PROGRESS_SECONDS:
-                    if sent < sources.STREAM_RATE * elapsed:
+                if sending > sources.PROGRESS_SECONDS:
+                    if sent < sources.STREAM_RATE * sending:
                         raise TimeoutError(f"the client reads slower than {sources.STREAM_RATE} bytes per second")
-                    window, sent = time.monotonic(), 0
+                    sending, sent = 0.0, 0
             await send({"type": "http.response.body", "body": b"", "more_body": False})
         finally:
             self.close()
@@ -392,7 +392,6 @@ def create_app(config: Path, db: Path, oauth2: OAuth2 | None) -> FastAPI:
     app.state.edits = threading.BoundedSemaphore(EDIT_SLOTS)
     app.state.admission = admission.Shares(REQUESTS, REQUESTS if oauth2 is None else USER_REQUESTS, USER_WAITING)
     if oauth2 is None:
-        # Every caller is administrator here, so a DNS-rebinding page must not reach the app under a foreign host name.
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=LOOPBACK_HOSTS)
     app.add_middleware(admission.InFlight, shares=app.state.admission, key=_admission(oauth2))
     app.mount("/static", StaticFiles(directory=str(files("media_library.app").joinpath("static"))), name="static")

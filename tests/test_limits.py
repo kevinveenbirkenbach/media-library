@@ -63,6 +63,23 @@ def test_a_fast_start_buys_no_credit_for_a_slow_tail(monkeypatch):
     assert closed == [True]
 
 
+def test_a_slow_source_with_a_fast_client_keeps_its_stream(monkeypatch):
+    monkeypatch.setattr(sources, "PROGRESS_SECONDS", 0.1)
+    sent, closed = [], []
+
+    async def send(message):
+        sent.append(message)
+
+    def trickle():
+        for _ in range(10):
+            time.sleep(0.05)
+            yield b"a"
+
+    anyio.run(paced(trickle(), closed).stream_response, send)
+    assert len(sent) == 12
+    assert closed == [True]
+
+
 def test_a_finished_stream_closes_its_body():
     sent, closed = [], []
 

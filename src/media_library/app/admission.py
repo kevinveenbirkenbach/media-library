@@ -30,7 +30,6 @@ class Shares:
             self.waiting[key] += 1
         try:
             with anyio.move_on_after(seconds):
-                # Polls instead of a condition: give() also runs in worker threads and weakref finalizers.
                 while not self.take(key):
                     await anyio.sleep(POLL_SECONDS)
                 return True
