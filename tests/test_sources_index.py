@@ -91,7 +91,8 @@ class Unreachable:
 def test_a_failing_source_keeps_its_rows_and_a_removed_source_loses_them(library, tmp_path):
     _, config, db = library
     other = sources.LocalSource("other", tmp_path / "lib")
-    assert index.build(db, [Unreachable(sources.load(config)[0].origin), other]) == (4, {"local": "share unreachable"})
+    unreachable = Unreachable(sources.load(config)[0].origin)
+    assert index.build(db, [unreachable, other]) == (4, {"local": "'share unreachable'"})
     assert index.build(db, [other]) == (2, {})
     assert index.build(db, []) == (0, {})
 
@@ -342,6 +343,12 @@ def test_search_sorts_ids_by_the_order_index(library):
     assert "TEMP B-TREE" not in plan
 
 
+def test_facets_read_their_indexes_without_a_sort(library):
+    for name, sql in index.FACETS.items():
+        plan = " ".join(row[3] for row in library[0].execute(f"EXPLAIN QUERY PLAN {sql}", (index.FACET_LIMIT,)))
+        assert "TEMP B-TREE" not in plan, (name, plan)
+
+
 def test_search_and_facets_stay_within_their_budgets(library, monkeypatch):
     connection = library[0]
     monkeypatch.setattr(index, "SEARCH_BYTES", 1)
@@ -384,6 +391,19 @@ def test_cli_index_and_search(library, capsys):
     lines = capsys.readouterr().out.splitlines()
     assert lines[0] == "2"
     assert json.loads(lines[1])["path"] == "images/beavers/2026-12-03_lake-dawn"
+
+
+def test_cli_search_prints_author_text_escaped(tmp_path, capsys):
+    title = "x\x9b2J\x9d0;t\x9cy\x7fz"
+    make(tmp_path / "lib", "images/beavers/2026-12-03_lake-dawn", title=title, date="2026-12-03", rights="CC0-1.0")
+    config = tmp_path / "sources.toml"
+    config.write_text('[[sources]]\nname = "local"\ntype = "local"\npath = "lib"\n')
+    db = tmp_path / "index.sqlite"
+    assert cli.main(["index", "--config", str(config), "--db", str(db)]) == 0
+    assert cli.main(["search", "--db", str(db)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert json.loads(lines[1])["title"] == title
+    assert not any(char in lines[1] for char in "\x7f\x9b\x9c\x9d")
 
 
 @pytest.mark.parametrize("body", ["[]", "{", '{"title": 1}', "[" * 100000])

@@ -303,7 +303,7 @@ def test_webdav_failed_listing_reports_the_share_text_escaped(monkeypatch, capsy
     assert set(built.kept) == {"cloud"}
     err = capsys.readouterr().err
     assert "kept the previous rows of cloud" in err
-    assert not any(char in err for char in "\x1b\x07\r\x9b")
+    assert not any(char in text for text in (err, built.kept["cloud"]) for char in "\x1b\x07\r\x9b")
 
 
 def test_webdav_listing_above_the_element_budget_is_a_failed_listing(monkeypatch):

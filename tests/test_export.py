@@ -185,3 +185,13 @@ def test_cli_export(movie, tmp_path, capsys):
             "--sources", str(movie / "films/teaser-v8/SOURCES.md"), "--to", str(tmp_path / "lib")]
     assert cli.main(argv) == 0
     assert len(capsys.readouterr().out.splitlines()) == 3
+
+
+def test_cli_export_prints_movie_file_names_escaped(movie, tmp_path, capsys):
+    (movie / "films/teaser-v8/work/poses/dl/x\x1b]0;t\x07\x1b[2K\r\x9b.png").write_bytes(b"dummy")
+    argv = ["export", "--from-dvc", str(movie), "--mapping", str(tmp_path / "mapping.toml"),
+            "--sources", str(movie / "films/teaser-v8/SOURCES.md"), "--to", str(tmp_path / "lib")]
+    assert cli.main(argv) == 0
+    out = capsys.readouterr().out
+    assert len(out.splitlines()) == 4
+    assert not any(char in out for char in "\x1b\x07\r\x9b")

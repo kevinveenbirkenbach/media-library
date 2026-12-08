@@ -16,8 +16,8 @@ media-library:
   image: ghcr.io/kevinveenbirkenbach/media-library
   version: "{{ lookup('role_version', 'web-app-cst-media-library') }}"
   repository: https://github.com/kevinveenbirkenbach/media-library.git
-  ref: "v{{ lookup('role_version', 'web-app-cst-media-library') }}"
-  ref_kind: tag
+  ref: "{{ lookup('role_commit', 'web-app-cst-media-library') }}"
+  ref_kind: commit
   backup:
     stop_required: true
   healthcheck:

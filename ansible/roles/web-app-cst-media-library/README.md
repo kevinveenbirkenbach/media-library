@@ -6,7 +6,7 @@
 
 ## Overview
 
-This custom role builds the app from its repository at the tag of the role's version and runs it as one container behind oauth2-proxy.
+This custom role builds the app from its repository at the exact commit the role was pulled from (`lookup('role_commit')`, so `source.version` must pin a tag or a full commit SHA) and runs it as one container behind oauth2-proxy.
 Every user of the `viewer`, `editor` or `administrator` group of the role may sign in; the app maps the group oauth2-proxy forwards to its own role.
 The sources come from `services.media-library.sources`: a `local` source names a `path` below `services.media-library.library_path`, the host folder mounted at `/library`; a `webdav` source names a `url` and takes its user and password from the vault credential `secrets.credentials.webdav.<source name>`.
 The search index lives in the role's own volume and is rebuilt from the sources at every start.

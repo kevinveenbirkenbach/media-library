@@ -10,6 +10,7 @@ from media_library.app import protocol
 
 REQUEST = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
 PARTIAL = b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Slow: "
+BULK = 64 << 20
 
 
 async def answer(_scope, _receive, send):
@@ -17,12 +18,20 @@ async def answer(_scope, _receive, send):
     await send({"type": "http.response.body", "body": b"ok"})
 
 
-@pytest.fixture
-def port(monkeypatch):
+async def bulk(_scope, _receive, send):
+    await send({"type": "http.response.start", "status": 200, "headers": [(b"content-length", str(BULK).encode())]})
+    for _ in range(BULK >> 20):
+        await send({"type": "http.response.body", "body": bytes(1 << 20), "more_body": True})
+    await send({"type": "http.response.body", "body": b""})
+
+
+@contextlib.contextmanager
+def serving(app, monkeypatch):
     monkeypatch.setattr(protocol, "HEAD_SECONDS", 0.5)
+    monkeypatch.setattr(protocol, "WRITE_SECONDS", 0.5)
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
-    server = uvicorn.Server(uvicorn.Config(answer, http=protocol.HeadDeadline, lifespan="off", log_level="warning"))
+    server = uvicorn.Server(uvicorn.Config(app, http=protocol.HeadDeadline, lifespan="off", log_level="warning"))
     thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
     thread.start()
     while not server.started:
@@ -32,6 +41,31 @@ def port(monkeypatch):
     finally:
         server.should_exit = True
         thread.join(5)
+
+
+@pytest.fixture
+def port(monkeypatch):
+    with serving(answer, monkeypatch) as bound:
+        yield bound
+
+
+def read_for(conn, seconds):
+    """Returns:
+        The bytes read within `seconds` and whether the server ended the connection in that time.
+    """
+    received = 0
+    deadline = time.monotonic() + seconds
+    try:
+        while time.monotonic() < deadline:
+            chunk = conn.recv(65536)
+            if not chunk:
+                return received, True
+            received += len(chunk)
+    except TimeoutError:
+        return received, False
+    except OSError:
+        return received, True
+    return received, False
 
 
 def read_until_closed(conn):
@@ -77,6 +111,18 @@ def test_a_body_still_unread_after_the_answer_closes_the_connection(port, head, 
         with contextlib.suppress(OSError):
             read_until_closed(conn)
     assert time.monotonic() - started < 3
+
+
+def test_a_peer_that_stops_reading_is_cut_off_at_the_write_deadline(monkeypatch):
+    with serving(bulk, monkeypatch) as bound, socket.socket() as conn:
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        conn.settimeout(1)
+        conn.connect(("127.0.0.1", bound))
+        conn.sendall(REQUEST)
+        time.sleep(2)
+        received, ended = read_for(conn, 3)
+    assert ended
+    assert received < BULK
 
 
 def test_a_kept_alive_connection_gets_a_new_head_deadline(port):

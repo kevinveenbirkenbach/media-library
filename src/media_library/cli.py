@@ -47,13 +47,13 @@ def _search(args: argparse.Namespace) -> int:
     connection = index.connect(args.db)
     filters = index.Filters(args.query, args.kind, args.subject, args.tag, args.rights)
     for row in index.search(connection, filters):
-        print(json.dumps({key: row[key] for key in ("store", "path", "title", "rights")}, ensure_ascii=False))
+        print(json.dumps({key: row[key] for key in ("store", "path", "title", "rights")}))
     return 0
 
 
 def _export(args: argparse.Namespace) -> int:
     for path in export.export(args.movie, args.mapping, args.sources, args.library):
-        print(path)
+        print(repr(path))
     return 0
 
 

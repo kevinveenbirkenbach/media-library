@@ -23,6 +23,7 @@ FACET_LIMIT = 1000
 QUERY_TOKENS = 16
 QUERY_CHARS = 1024
 WAL_LIMIT = "PRAGMA journal_size_limit=16777216"
+CACHE_LIMIT = "PRAGMA cache_size=-512"
 WAL_BYTES = int(WAL_LIMIT.rsplit("=", 1)[1])
 LOG_LIMIT = 100
 PROGRESS_OPCODES = 10_000
@@ -33,6 +34,9 @@ CREATE TABLE IF NOT EXISTS collections (
     id INTEGER PRIMARY KEY, source TEXT NOT NULL, path TEXT NOT NULL, kind TEXT, subject TEXT,
     title TEXT, rights TEXT, date TEXT, data TEXT NOT NULL, UNIQUE (source, path));
 CREATE INDEX IF NOT EXISTS collections_order ON collections (date DESC, source, path);
+CREATE INDEX IF NOT EXISTS collections_kind ON collections (kind);
+CREATE INDEX IF NOT EXISTS collections_subject ON collections (subject);
+CREATE INDEX IF NOT EXISTS collections_rights ON collections (rights);
 CREATE TABLE IF NOT EXISTS tags (collection INTEGER NOT NULL, value TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS tags_value ON tags (value, collection);
 CREATE INDEX IF NOT EXISTS tags_collection ON tags (collection);
@@ -103,6 +107,7 @@ def connect(db: Path, seconds: float | None = None) -> sqlite3.Connection:
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA journal_mode=WAL")
     connection.execute(WAL_LIMIT)
+    connection.execute(CACHE_LIMIT)
     connection.executescript(SCHEMA)
     if seconds is not None:
         deadline = time.monotonic() + seconds
@@ -173,8 +178,9 @@ def _refresh(connection: sqlite3.Connection, source: Source) -> str | None:
                 _insert(connection, source.name, path, json.loads(text))
         _checkpoint(connection)
     except (OSError, ValueError, http.client.HTTPException, sqlite3.OperationalError) as error:
-        print(f"kept the previous rows of {source.name}: {str(error)!r}", file=sys.stderr)
-        return str(error)
+        reason = repr(str(error))
+        print(f"kept the previous rows of {source.name}: {reason}", file=sys.stderr)
+        return reason
     return None
 
 
@@ -272,15 +278,17 @@ def media_type(connection: sqlite3.Connection, source: str, path: str, item: str
     return row[0] if row else None
 
 
+FACETS = {
+    "kind": "SELECT DISTINCT kind FROM collections ORDER BY 1 LIMIT ?",
+    "subject": "SELECT DISTINCT subject FROM collections ORDER BY 1 LIMIT ?",
+    "rights": "SELECT DISTINCT rights FROM collections ORDER BY 1 LIMIT ?",
+    "tag": "SELECT DISTINCT value FROM tags ORDER BY 1 LIMIT ?",
+}
+
+
 def facets(connection: sqlite3.Connection) -> dict[str, list[str]]:
-    def distinct(sql: str) -> list[str]:
-        return [row[0] for row in connection.execute(sql + " LIMIT ?", (FACET_LIMIT,)) if row[0]]
-    return {
-        "kind": distinct("SELECT DISTINCT kind FROM collections ORDER BY 1"),
-        "subject": distinct("SELECT DISTINCT subject FROM collections ORDER BY 1"),
-        "rights": distinct("SELECT DISTINCT rights FROM collections ORDER BY 1"),
-        "tag": distinct("SELECT DISTINCT value FROM tags ORDER BY 1"),
-    }
+    return {name: [row[0] for row in connection.execute(sql, (FACET_LIMIT,)) if row[0]]
+            for name, sql in FACETS.items()}
 
 
 def _fts_tokens(text: str) -> int:
