@@ -90,7 +90,16 @@ def test_validate_names_every_missing_extra_and_changed_file(folder, capsys):
     (folder / "theme.flac").write_bytes(b"flac-bytes-edited")
     assert cli.main(["validate", str(folder)]) == 1
     assert capsys.readouterr().out.splitlines() == [
-        f"{folder}: missing: 'lake.png'", f"{folder}: extra: 'new\\x1b[2J.png'", f"{folder}: changed: 'theme.flac'"]
+        f"{str(folder)!r}: missing: 'lake.png'", f"{str(folder)!r}: extra: 'new\\x1b[2J.png'",
+        f"{str(folder)!r}: changed: 'theme.flac'"]
+
+
+def test_validate_prints_an_author_named_folder_escaped(folder, capsys):
+    named = folder.rename(folder.with_name(folder.name + "\x1b[8m"))
+    (named / "lake.png").unlink()
+    assert cli.main(["validate", str(named)]) == 1
+    out = capsys.readouterr().out
+    assert out and not any(control in out for control in ("\x1b", "\x07", "\r", "\x9b"))
 
 
 def test_same_size_edit_is_changed(folder):

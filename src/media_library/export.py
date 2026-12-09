@@ -94,6 +94,9 @@ def _inputs(root: Path, entry: dict) -> list[tuple[str, str]]:
     clashes = sorted({name for name in names if names.count(name) > 1})
     if clashes:
         raise ValueError(f"{entry['path']}: several inputs map to {clashes}")
+    reserved = sorted(set(names) & collection.META_FILES)
+    if reserved:
+        raise ValueError(f"{entry['path']}: inputs take the names of the collection's own files: {reserved}")
     return files
 
 

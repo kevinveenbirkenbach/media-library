@@ -23,7 +23,7 @@ def _validate(args: argparse.Namespace) -> int:
     failed = False
     for folder in args.folders:
         for problem in collection.validate(folder):
-            print(f"{folder}: {problem}")
+            print(f"{str(folder)!r}: {problem}")
             failed = True
     return 1 if failed else 0
 
@@ -32,7 +32,7 @@ def _seal(args: argparse.Namespace) -> int:
     try:
         collection.seal(args.folder, json.loads(args.meta.read_text()))
     except ValueError as error:
-        print(f"{args.folder}: {error}", file=sys.stderr)
+        print(f"{str(args.folder)!r}: {error}", file=sys.stderr)
         return 1
     return 0
 

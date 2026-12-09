@@ -39,6 +39,8 @@ LISTING_ATTRIBUTES = 20_000
 LISTING_NAMES = 4096
 CRAWL_BYTES = 16 << 20
 STREAM_SLOTS = 8
+WEBDAV_SLOTS = 16
+WEBDAV_STREAMS = threading.BoundedSemaphore(WEBDAV_SLOTS)
 
 
 class SourceBusy(Exception):
@@ -218,23 +220,43 @@ def hold(chunks: Iterator[bytes], status: int, headers: dict[str, str], release:
     return Body(chunks, status, headers, weakref.finalize(chunks, release))
 
 
-def _slotted(slots: threading.BoundedSemaphore, name: str,
-             start: Callable[[], tuple[Iterator[bytes], int, dict[str, str], Callable[[], None]]]) -> Body:
-    if not slots.acquire(blocking=False):
-        raise SourceBusy(f"source {name!r} already streams {STREAM_SLOTS} files")
+Opened = tuple[Iterator[bytes], int, dict[str, str], Callable[[], None]]
+Gate = tuple[threading.BoundedSemaphore, str]
+
+
+def _slotted(gates: list[Gate], start: Callable[[], Opened]) -> Body:
+    """Args:
+        gates: (semaphore, busy message) pairs, each taken without blocking in order; SourceBusy with the message
+            of the first one that is full.
+        start: opens the stream once every gate is taken.
+    """
+    taken = []
+
+    def give() -> None:
+        for slots in reversed(taken):
+            slots.release()
+
     try:
+        for slots, busy in gates:
+            if not slots.acquire(blocking=False):
+                raise SourceBusy(busy)
+            taken.append(slots)
         chunks, status, headers, closing = start()
     except BaseException:
-        slots.release()
+        give()
         raise
 
     def release() -> None:
         try:
             closing()
         finally:
-            slots.release()
+            give()
 
     return hold(chunks, status, headers, release)
+
+
+def _own_slots(source) -> Gate:
+    return source.slots, f"source {source.name!r} already streams {STREAM_SLOTS} files"
 
 
 def _paced(response) -> Iterator[bytes]:
@@ -299,7 +321,7 @@ class LocalSource:
         return read_beneath(self.root, path, METADATA_LIMIT)
 
     def stream(self, path: str, byte_range: str | None) -> Body:
-        return _slotted(self.slots, self.name, lambda: self._open(path, byte_range))
+        return _slotted([_own_slots(self)], lambda: self._open(path, byte_range))
 
     def _open(self, path: str, byte_range: str | None):
         handle = os.fdopen(open_beneath(self.root, path, READ), "rb")
@@ -430,7 +452,8 @@ class WebDavSource:
             return _capped(response, METADATA_LIMIT)
 
     def stream(self, path: str, byte_range: str | None) -> Body:
-        return _slotted(self.slots, self.name, lambda: self._open(path, byte_range))
+        shared = WEBDAV_STREAMS, f"WebDAV sources already stream {WEBDAV_SLOTS} files"
+        return _slotted([shared, _own_slots(self)], lambda: self._open(path, byte_range))
 
     def _open(self, path: str, byte_range: str | None):
         forwarded = byte_range if byte_range and RANGE.fullmatch(byte_range) else None

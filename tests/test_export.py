@@ -180,6 +180,16 @@ def test_clashing_names_fail(movie, tmp_path):
         run(movie, tmp_path)
 
 
+@pytest.mark.parametrize("name", sorted(collection.META_FILES))
+def test_input_named_like_collection_metadata_fails_and_keeps_it(movie, tmp_path, name):
+    run(movie, tmp_path)
+    before = snapshot(tmp_path / "lib")
+    (movie / "films/teaser-v8/work/poses/dl" / name).write_text("planted")
+    with pytest.raises(ValueError, match="collection's own files"):
+        run(movie, tmp_path)
+    assert snapshot(tmp_path / "lib") == before
+
+
 def test_cli_export(movie, tmp_path, capsys):
     argv = ["export", "--from-dvc", str(movie), "--mapping", str(tmp_path / "mapping.toml"),
             "--sources", str(movie / "films/teaser-v8/SOURCES.md"), "--to", str(tmp_path / "lib")]

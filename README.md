@@ -53,16 +53,17 @@ Load limits: at most 100 requests at once and 10 per user (a request without the
 address); up to 64 more of a user wait up to 10 s for a slot (503 after that or above 64). Two searches run at once
 and one per user (503 above), a query holds at most 1024 characters and 16 words (422 above); one edit at a time
 (another gets 429, one during an index rebuild 503) with a body of at most 1 MiB (413 above); each source streams at
-most 8 files at once (503 above) and each user 2, its further downloads wait up to 10 s for one of them to end. A
-request head must arrive within 10 s of its connection or first byte, a connection whose request body is still unread
-after its answer is closed, every message of an answer must leave within 16 s, a connection whose client stops reading
-is cut off 16 s after its write buffer fills, and a search answer or download ends when the client reads slower than
-64 KiB/s over any minute. A WebDAV answer must arrive within 120 s and a download must send 64 KiB per minute, each
-read included. A `collection.json` with more than 200 000 brackets is skipped, a WebDAV listing with a DTD, an
-unknown encoding, more than 200 000 elements, 20 000 attributes or 4096 distinct names fails, and an edit that would
-write one gets 422. A source whose listing fails or exceeds a budget keeps its previous rows; `POST /api/reindex` answers
-`{"collections": N, "kept": {source: reason}}` and `media-library index` exits 1 for such a source; the answer and the
-log carry the reason escaped. An edit whose source cannot be read or written gets 502.
+most 8 files at once, all WebDAV sources together 16 (503 above), and each user 2, its further downloads wait up
+to 10 s for one of them to end. A request head must arrive within 10 s of its connection or first byte, a connection
+whose request body is still unread after its answer is closed, every message of an answer must leave within 16 s, a
+connection whose client stops reading is cut off 16 s after its write buffer fills or its close begins, and a search
+answer or download ends when the client reads slower than 64 KiB/s over any minute. A WebDAV answer must arrive
+within 120 s and a download must send 64 KiB per minute, each read included. A `collection.json` with more than
+200 000 brackets is skipped, a WebDAV listing with a DTD, an unknown encoding, more than 200 000 elements, 20 000
+attributes or 4096 distinct names fails, and an edit that would write one gets 422. A source whose listing fails or
+exceeds a budget keeps its previous rows; `POST /api/reindex` answers `{"collections": N, "kept": {source: reason}}`
+and `media-library index` exits 1 for such a source; the answer and the log carry the reason escaped. An edit whose
+source cannot be read or written gets 502.
 
 The image runs as the UID and GID of its required build arg `APP_UID` (local compose: `ML_UID`; Infinito.Nexus role:
 `services.media-library.uid`, 10001). An edit replaces `collection.json` by writing a new file beside it and renaming

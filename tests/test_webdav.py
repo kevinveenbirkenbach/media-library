@@ -342,6 +342,20 @@ def test_webdav_streams_at_most_its_slots_at_once(monkeypatch):
     assert list(source.stream("b.png", None).chunks) == [b"data"]
 
 
+def test_webdav_sources_together_stream_at_most_the_shared_slots(monkeypatch):
+    monkeypatch.setattr(sources, "WEBDAV_STREAMS", threading.BoundedSemaphore(1))
+    first, second = (sources.WebDavSource(name, "https://cloud.example.org/dav/", TOKEN, PASSWORD) for name in "ab")
+    for source in (first, second):
+        monkeypatch.setattr(source, "_request", lambda *_args, **_kwargs: Listing(b"data"))
+    held = first.stream("a.png", None)
+    with pytest.raises(sources.SourceBusy, match="WebDAV sources"):
+        second.stream("b.png", None)
+    assert second.slots.acquire(blocking=False)
+    second.slots.release()
+    held.close()
+    assert list(second.stream("b.png", None).chunks) == [b"data"]
+
+
 def test_webdav_download_below_the_minimum_progress_is_aborted(monkeypatch):
     source = sources.WebDavSource("cloud", "https://cloud.example.org/dav/", TOKEN, PASSWORD)
     monkeypatch.setattr(source, "_request", lambda *_args, **_kwargs: Listing(b"slow"))

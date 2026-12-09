@@ -12,9 +12,18 @@ WRITE_SECONDS = sources.SEND_SECONDS
 class HeadDeadline(H11Protocol):
     head_timer: asyncio.TimerHandle | None = None
     write_timer: asyncio.TimerHandle | None = None
+    close_timer: asyncio.TimerHandle | None = None
 
     def connection_made(self, transport: asyncio.Transport) -> None:
         super().connection_made(transport)
+        drain = transport.close
+
+        def close() -> None:
+            drain()
+            if transport.get_write_buffer_size() and self.close_timer is None:
+                self.close_timer = self.loop.call_later(WRITE_SECONDS, transport.abort)
+
+        transport.close = close
         self._arm()
 
     def data_received(self, data: bytes) -> None:
@@ -41,6 +50,8 @@ class HeadDeadline(H11Protocol):
     def connection_lost(self, exc: Exception | None) -> None:
         self._disarm()
         self._stop_writing_timer()
+        if self.close_timer is not None:
+            self.close_timer.cancel()
         super().connection_lost(exc)
 
     def _arm(self) -> None:

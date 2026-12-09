@@ -25,13 +25,27 @@ async def bulk(_scope, _receive, send):
     await send({"type": "http.response.body", "body": b""})
 
 
+async def closing_bulk(_scope, _receive, send):
+    headers = [(b"content-length", str(BULK).encode()), (b"connection", b"close")]
+    await send({"type": "http.response.start", "status": 200, "headers": headers})
+    for _ in range(BULK >> 20):
+        await send({"type": "http.response.body", "body": bytes(1 << 20), "more_body": True})
+    await send({"type": "http.response.body", "body": b""})
+
+
+class NeverPaused(protocol.HeadDeadline):
+    def connection_made(self, transport):
+        transport.set_write_buffer_limits(high=2 * BULK)
+        super().connection_made(transport)
+
+
 @contextlib.contextmanager
-def serving(app, monkeypatch):
+def serving(app, monkeypatch, http):
     monkeypatch.setattr(protocol, "HEAD_SECONDS", 0.5)
     monkeypatch.setattr(protocol, "WRITE_SECONDS", 0.5)
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
-    server = uvicorn.Server(uvicorn.Config(app, http=protocol.HeadDeadline, lifespan="off", log_level="warning"))
+    server = uvicorn.Server(uvicorn.Config(app, http=http, lifespan="off", log_level="warning"))
     thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
     thread.start()
     while not server.started:
@@ -45,7 +59,7 @@ def serving(app, monkeypatch):
 
 @pytest.fixture
 def port(monkeypatch):
-    with serving(answer, monkeypatch) as bound:
+    with serving(answer, monkeypatch, protocol.HeadDeadline) as bound:
         yield bound
 
 
@@ -113,8 +127,10 @@ def test_a_body_still_unread_after_the_answer_closes_the_connection(port, head, 
     assert time.monotonic() - started < 3
 
 
-def test_a_peer_that_stops_reading_is_cut_off_at_the_write_deadline(monkeypatch):
-    with serving(bulk, monkeypatch) as bound, socket.socket() as conn:
+@pytest.mark.parametrize("app, http", [(bulk, protocol.HeadDeadline), (closing_bulk, NeverPaused)],
+                         ids=["paused-answer", "closing-answer-below-the-pause-mark"])
+def test_a_peer_that_stops_reading_is_cut_off_at_the_write_deadline(monkeypatch, app, http):
+    with serving(app, monkeypatch, http) as bound, socket.socket() as conn:
         conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
         conn.settimeout(1)
         conn.connect(("127.0.0.1", bound))
