@@ -70,6 +70,20 @@ def _serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _healthcheck(args: argparse.Namespace) -> int:
+    import urllib.request
+
+    from media_library.app.admission import HEALTH_PATH
+
+    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        direct.open(f"http://127.0.0.1:{args.port}{HEALTH_PATH}", timeout=2).close()
+    except OSError as error:
+        print(f"healthcheck failed: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="media-library")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -100,6 +114,9 @@ def _parser() -> argparse.ArgumentParser:
     serve.add_argument("--host", required=True)
     serve.add_argument("--port", type=int, required=True)
     serve.set_defaults(run=_serve)
+    healthcheck = commands.add_parser("healthcheck", help="exit 0 when the app on loopback answers its health path")
+    healthcheck.add_argument("--port", type=int, required=True)
+    healthcheck.set_defaults(run=_healthcheck)
     return parser
 
 

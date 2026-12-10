@@ -208,6 +208,17 @@ def test_requests_without_the_proxy_secret_share_the_slots_of_their_client_addre
         assert web.get("/api/me", headers=as_user("viewer", "alice")).status_code == 200
 
 
+def test_the_healthcheck_answers_while_the_request_pool_is_full(setup, monkeypatch):
+    monkeypatch.setattr(app_module, "REQUESTS", 1)
+    monkeypatch.setattr(admission, "WAIT_SECONDS", 0.2)
+    web = client(setup, oauth2=True)
+    with admitted(web, "user:alice", 1):
+        assert web.get("/static/app.css").status_code == 503
+        answer = web.get(admission.HEALTH_PATH)
+        assert (answer.status_code, answer.text) == (200, "ok")
+        assert web.app.state.admission.held.total() == 1
+
+
 def test_a_request_whose_answer_cannot_leave_frees_its_slot_after_one_send_deadline(monkeypatch):
     monkeypatch.setattr(sources, "SEND_SECONDS", 0.1)
     shares = admission.Shares(1, 1, 0)
@@ -220,7 +231,7 @@ def test_a_request_whose_answer_cannot_leave_frees_its_slot_after_one_send_deadl
 
     started = time.monotonic()
     with pytest.raises(TimeoutError):
-        anyio.run(admission.InFlight(app, shares, lambda _scope: "peer"), {"type": "http"}, None, stalled)
+        anyio.run(admission.InFlight(app, shares, lambda _scope: "peer"), {"type": "http", "path": "/"}, None, stalled)
     assert time.monotonic() - started < 5
     assert shares.held.total() == 0
 

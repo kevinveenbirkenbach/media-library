@@ -9,6 +9,7 @@ from media_library import sources
 
 WAIT_SECONDS = 10
 POLL_SECONDS = 0.05
+HEALTH_PATH = "/healthz"
 
 
 class Shares:
@@ -60,7 +61,8 @@ class InFlight:
             app: the wrapped ASGI application.
             shares: HTTP requests handled at once, counted from a complete request head, in total and per key; up to
                 its waiting more of a key wait WAIT_SECONDS for a slot, the rest get 503. Every message a request
-                sends must leave within sources.SEND_SECONDS.
+                sends must leave within sources.SEND_SECONDS. A request for HEALTH_PATH gets a constant "ok" without
+                a slot, so a full pool never fails the container healthcheck.
             key: the admission key of a request scope.
         """
         self.app, self.shares, self.key = app, shares, key
@@ -74,6 +76,9 @@ class InFlight:
             with anyio.fail_after(sources.SEND_SECONDS):
                 await send(message)
 
+        if scope["path"] == HEALTH_PATH:
+            await PlainTextResponse("ok")(scope, receive, bounded)
+            return
         key = self.key(scope)
         if not await self.shares.wait(key, WAIT_SECONDS):
             await PlainTextResponse("too many requests at once, try again", status_code=503)(scope, receive, bounded)

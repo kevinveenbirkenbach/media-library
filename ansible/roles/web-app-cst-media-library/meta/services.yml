@@ -18,7 +18,8 @@ media-library:
   backup:
     stop_required: true
   healthcheck:
-    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/static/app.css', timeout=2)"]
+    flavor: http_status
+    path: healthz
   ports:
     internal:
       http: 8080

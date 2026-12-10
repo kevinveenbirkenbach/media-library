@@ -44,7 +44,7 @@ def stack(tmp_path):
 
 def test_compose_serves_the_local_source_within_60_seconds(stack):
     started = time.monotonic()
-    compose(stack, "up", "--detach", "app")
+    compose(stack, "up", "--detach", "--wait", "app")
     probe = compose(stack, "run", "--rm", "probe", f"http://127.0.0.1:{stack['ML_PORT']}/api/search?q=dawn")
     assert time.monotonic() - started < 60
     assert [(row["store"], row["path"], row["title"]) for row in json.loads(probe.stdout)] == [

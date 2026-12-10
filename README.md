@@ -33,6 +33,7 @@ Search, filters, previews and metadata editing. Settings:
 
 | Variable | Meaning |
 | --- | --- |
+| `ML_HOST`, `ML_PORT` | address and port the image's `serve` listens on and its `healthcheck` probes; the container refuses to start without them |
 | `ML_CONFIG` | sources TOML |
 | `ML_DB` | SQLite index, rebuilt in the background at every start |
 | `ML_OAUTH2` | `true` behind oauth2-proxy, else `false` |

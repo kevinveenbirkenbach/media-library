@@ -14,7 +14,6 @@ RUN : "${APP_UID:?set the APP_UID build arg to the UID and GID the app runs as}"
   && mkdir -p /data && chown "${APP_UID}:${APP_UID}" /data
 
 USER ${APP_UID}:${APP_UID}
-EXPOSE 8080
 HEALTHCHECK --interval=10s --timeout=3s --retries=6 \
-  CMD ["python", "-c", "import urllib.request, sys; urllib.request.urlopen('http://127.0.0.1:8080/static/app.css', timeout=2)"]
-CMD ["media-library", "serve", "--host", "0.0.0.0", "--port", "8080"]
+  CMD exec media-library healthcheck --port "$ML_PORT"
+CMD ["sh", "-c", "exec media-library serve --host \"${ML_HOST:?set ML_HOST, the address the app listens on}\" --port \"${ML_PORT:?set ML_PORT, the port the app listens on}\""]
