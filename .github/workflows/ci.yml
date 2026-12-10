@@ -40,9 +40,14 @@ jobs:
       - name: Unit tests
         run: '"${RUNNER_TEMP}/venv/bin/python" -m pytest -q -p no:cacheprovider tests'
 
+  quality:
+    permissions:
+      contents: read
+    uses: infinito-nexus/quality/.github/workflows/quality.yml@51ac36ccacec8a8dc13fcf3c348d53ba7dfabf55
+
   build:
     name: Build image (${{ matrix.arch }})
-    needs: test
+    needs: [test, quality]
     runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
