@@ -14,6 +14,7 @@ RUN : "${APP_UID:?set the APP_UID build arg to the UID and GID the app runs as}"
   && mkdir -p /data && chown "${APP_UID}:${APP_UID}" /data
 
 USER ${APP_UID}:${APP_UID}
+ENV MALLOC_ARENA_MAX=2
 HEALTHCHECK --interval=10s --timeout=3s --retries=6 \
   CMD exec media-library healthcheck --port "$ML_PORT"
 CMD ["sh", "-c", "exec media-library serve --host \"${ML_HOST:?set ML_HOST, the address the app listens on}\" --port \"${ML_PORT:?set ML_PORT, the port the app listens on}\""]
