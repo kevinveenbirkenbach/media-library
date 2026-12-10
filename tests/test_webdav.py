@@ -1,5 +1,6 @@
 import contextlib
 import http.client
+import importlib
 import io
 import json
 import socketserver
@@ -107,15 +108,23 @@ class Redirecting(BaseHTTPRequestHandler):
         pass
 
 
-def test_webdav_never_follows_a_redirect_with_the_credentials():
+@pytest.mark.parametrize("proxied", [False, True], ids=["direct", "http-proxy-in-the-environment"])
+def test_webdav_sends_the_credentials_only_to_the_share_and_never_follows_a_redirect(monkeypatch, proxied):
     Redirecting.seen = []
     server = HTTPServer(("127.0.0.1", 0), Redirecting)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        source = sources.WebDavSource("cloud", f"http://127.0.0.1:{server.server_port}/dav/", TOKEN, PASSWORD)
-        with pytest.raises(urllib.error.HTTPError, match="302"):
-            source.read("a.png")
+        with monkeypatch.context() as env:
+            if proxied:
+                env.setenv("http_proxy", "http://127.0.0.1:9")
+                env.delenv("no_proxy", raising=False)
+                env.delenv("NO_PROXY", raising=False)
+            importlib.reload(transport)
+            source = sources.WebDavSource("cloud", f"http://127.0.0.1:{server.server_port}/dav/", TOKEN, PASSWORD)
+            with pytest.raises(urllib.error.HTTPError, match="302"):
+                source.read("a.png")
     finally:
+        importlib.reload(transport)
         server.shutdown()
     assert [path for path, _ in Redirecting.seen] == ["/dav/a.png"]
 

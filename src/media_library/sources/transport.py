@@ -65,5 +65,12 @@ class _HTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(_HTTPSConnection, req, context=TLS)
 
 
+def tunnels() -> dict[str, str]:
+    """Returns:
+        The environment's proxies without the one for plain http.
+    """
+    return {scheme: url for scheme, url in urllib.request.getproxies().items() if scheme != "http"}
+
+
 TLS = ssl.create_default_context()
-OPENER = urllib.request.build_opener(_NoRedirect, _HTTPHandler, _HTTPSHandler)
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler(tunnels()), _NoRedirect, _HTTPHandler, _HTTPSHandler)
