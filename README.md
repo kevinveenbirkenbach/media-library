@@ -65,8 +65,8 @@ exceeds a budget keeps its previous rows; `POST /api/reindex` answers `{"collect
 and `media-library index` exits 1 for such a source; the answer and the log carry the reason escaped. An edit whose
 source cannot be read or written gets 502.
 
-The image runs as the UID and GID of its required build arg `APP_UID` (local compose: `ML_UID`; Infinito.Nexus role:
-`services.media-library.uid`, 10001). An edit replaces `collection.json` by writing a new file beside it and renaming
+The image runs as the UID and GID of its required build arg `APP_UID` (local compose: `ML_UID`; the image CI
+publishes, which the Infinito.Nexus role pulls: 10001). An edit replaces `collection.json` by writing a new file beside it and renaming
 it over the old one, so that UID needs write permission on each collection folder, not only on the file. Grant it to
 that UID alone, for example `setfacl -R -m u:<uid>:rwX,d:u:<uid>:rwX <library>`, never with `chmod o+w`: write
 permission on a folder lets its holder replace or delete every file in it. An index volume written under another UID

@@ -14,10 +14,7 @@ media-library:
   replicas: 1 # nocheck: single-replica  index, build lock and edit lock live in one process; a second task serves a diverging index and loses edits
   name: media-library
   image: ghcr.io/kevinveenbirkenbach/media-library
-  version: "{{ lookup('role_version', 'web-app-cst-media-library') }}"
-  repository: https://github.com/kevinveenbirkenbach/media-library.git
-  ref: "{{ lookup('role_commit', 'web-app-cst-media-library') }}"
-  ref_kind: commit
+  version: "v{{ lookup('role_version', 'web-app-cst-media-library') }}"
   backup:
     stop_required: true
   healthcheck:
@@ -38,7 +35,6 @@ media-library:
     - web-app-keycloak
   lifecycle: pre-alpha
   library_path: ""
-  uid: 10001
   sources: []
 sso:
   bond: 1
@@ -116,9 +112,6 @@ semaphore:
 # nocheck: dynamic-flag, playwright-service-flag  every role with a compose project or a vhost declares the stack literally (045 decision 2); no spec gates on it
 stack:
   bond: 1
-  checkout:
-    ref: "{{ lookup('config', 'web-app-cst-media-library', 'services.media-library.ref') }}"
-    url: "{{ lookup('config', 'web-app-cst-media-library', 'services.media-library.repository') }}"
   enabled: true
   flush: true
   shared: true
