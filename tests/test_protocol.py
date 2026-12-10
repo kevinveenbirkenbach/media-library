@@ -18,19 +18,25 @@ async def answer(_scope, _receive, send):
     await send({"type": "http.response.body", "body": b"ok"})
 
 
-async def bulk(_scope, _receive, send):
-    await send({"type": "http.response.start", "status": 200, "headers": [(b"content-length", str(BULK).encode())]})
-    for _ in range(BULK >> 20):
-        await send({"type": "http.response.body", "body": bytes(1 << 20), "more_body": True})
-    await send({"type": "http.response.body", "body": b""})
+def bulk_answer(*extra):
+    """Args:
+        extra: response headers sent after content-length.
+
+    Returns:
+        An ASGI app answering BULK zero bytes in 1 MiB chunks.
+    """
+    async def app(_scope, _receive, send):
+        headers = [(b"content-length", str(BULK).encode()), *extra]
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        for _ in range(BULK >> 20):
+            await send({"type": "http.response.body", "body": bytes(1 << 20), "more_body": True})
+        await send({"type": "http.response.body", "body": b""})
+
+    return app
 
 
-async def closing_bulk(_scope, _receive, send):
-    headers = [(b"content-length", str(BULK).encode()), (b"connection", b"close")]
-    await send({"type": "http.response.start", "status": 200, "headers": headers})
-    for _ in range(BULK >> 20):
-        await send({"type": "http.response.body", "body": bytes(1 << 20), "more_body": True})
-    await send({"type": "http.response.body", "body": b""})
+bulk = bulk_answer()
+closing_bulk = bulk_answer((b"connection", b"close"))
 
 
 class NeverPaused(protocol.HeadDeadline):
