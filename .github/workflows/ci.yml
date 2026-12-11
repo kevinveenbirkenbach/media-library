@@ -31,8 +31,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m venv "${RUNNER_TEMP}/venv"
-          "${RUNNER_TEMP}/venv/bin/pip" install --require-hashes -r requirements.lock
-          "${RUNNER_TEMP}/venv/bin/pip" install pytest ruff wsgidav httpx
+          "${RUNNER_TEMP}/venv/bin/pip" install --require-hashes -r requirements-dev.lock
 
       - name: Lint
         run: '"${RUNNER_TEMP}/venv/bin/ruff" check src tests e2e'
@@ -138,7 +137,7 @@ jobs:
         run: |
           set -euo pipefail
           tags=(-t "${IMAGE}:${REF_NAME}")
-          newest="$(git tag --list 'v*' | sort -V | tail -n1)"
+          newest="$(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)"
           if [ "${REF_NAME}" = "${newest}" ]; then
             tags+=(-t "${IMAGE}:latest")
           fi
