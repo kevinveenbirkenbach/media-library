@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.1.2] - 2026-12-13
+
+Fixed:
+
+- Tests: healthcheck import probe runs without an installed package
+- CI: release image builds again; v0.1.1 had stopped at this test
+
+Contributors:
+
+- [Kevin Veen-Birkenbach](https://veen.world): healthcheck test fix
+
 ## [0.1.1] - 2026-12-13
 
 Added:
