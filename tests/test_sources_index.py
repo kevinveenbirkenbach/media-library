@@ -141,7 +141,7 @@ def test_a_local_walk_stops_above_its_path_and_queue_budgets(library, monkeypatc
     _, config, _ = library
     source = sources.load(config)[0]
     monkeypatch.setattr(sources, "PATH_LIMIT", len("images/beavers"))
-    with pytest.raises(ValueError, match=r"longer than .* at 'images/beavers/"):
+    with pytest.raises(ValueError, match=rf"longer than {len('images/beavers')} bytes at '(images|videos)/[^/]+/"):
         list(source.collections(time.monotonic() + 60))
     monkeypatch.setattr(sources, "PATH_LIMIT", 4096)
     monkeypatch.setattr(sources, "CRAWL_BYTES", len("images") + len("videos") - 1)
