@@ -2,12 +2,14 @@ import subprocess
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
 from media_library import cli, health
 
 HEAVY = ("media_library.app", "media_library.index", "media_library.sources", "fastapi", "starlette", "uvicorn")
+SOURCE_ROOT = str(Path(health.__file__).resolve().parents[1])
 
 
 class _Health(BaseHTTPRequestHandler):
@@ -50,9 +52,12 @@ def test_healthcheck_fails_when_the_health_path_answers_another_body(server, mon
 
 
 def test_the_image_probe_imports_no_app_module():
-    listing = "import sys, media_library.health; print(sorted(m for m in sys.modules if m.startswith(HEAVY)))"
+    listing = "import media_library.health; print(sorted(m for m in sys.modules if m.startswith(HEAVY)))"
     probe = subprocess.run(
-        [sys.executable, "-I", "-c", f"HEAVY = {HEAVY!r}; {listing}"], capture_output=True, text=True, check=True
+        [sys.executable, "-I", "-c", f"import sys; sys.path.insert(0, {SOURCE_ROOT!r}); HEAVY = {HEAVY!r}; {listing}"],
+        capture_output=True,
+        text=True,
+        check=True,
     )
     assert probe.stdout.strip() == "[]"
 
