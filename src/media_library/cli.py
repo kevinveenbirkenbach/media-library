@@ -71,17 +71,9 @@ def _serve(args: argparse.Namespace) -> int:
 
 
 def _healthcheck(args: argparse.Namespace) -> int:
-    import urllib.request
+    from media_library import health
 
-    from media_library.app.admission import HEALTH_PATH
-
-    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        direct.open(f"http://127.0.0.1:{args.port}{HEALTH_PATH}", timeout=2).close()
-    except OSError as error:
-        print(f"healthcheck failed: {error}", file=sys.stderr)
-        return 1
-    return 0
+    return health.probe(args.port)
 
 
 def _parser() -> argparse.ArgumentParser:

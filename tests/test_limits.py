@@ -7,7 +7,7 @@ import anyio
 import pytest
 
 from media_library import app as app_module
-from media_library import sources
+from media_library import health, sources
 from media_library.app import admission
 from tests.support import PATH, USER, as_group, as_user, client, editing_slowly
 
@@ -214,9 +214,16 @@ def test_the_healthcheck_answers_while_the_request_pool_is_full(setup, monkeypat
     web = client(setup, oauth2=True)
     with admitted(web, "user:alice", 1):
         assert web.get("/static/app.css").status_code == 503
-        answer = web.get(admission.HEALTH_PATH)
-        assert (answer.status_code, answer.text) == (200, "ok")
+        answer = web.get(health.PATH)
+        assert (answer.status_code, answer.content) == (200, health.BODY)
         assert web.app.state.admission.held.total() == 1
+
+
+def test_the_health_path_answers_only_get_and_head(setup):
+    web = client(setup, oauth2=True)
+    assert web.head(health.PATH).status_code == 200
+    answer = web.post(health.PATH)
+    assert (answer.status_code, answer.content) != (200, health.BODY)
 
 
 def test_a_request_whose_answer_cannot_leave_frees_its_slot_after_one_send_deadline(monkeypatch):

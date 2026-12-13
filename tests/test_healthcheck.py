@@ -1,18 +1,23 @@
+import subprocess
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from media_library import cli
-from media_library.app.admission import HEALTH_PATH
+from media_library import cli, health
+
+HEAVY = ("media_library.app", "media_library.index", "media_library.sources", "fastapi", "starlette", "uvicorn")
 
 
 class _Health(BaseHTTPRequestHandler):
     status = 200
+    body = health.BODY
 
     def do_GET(self):
-        self.send_response(self.status if self.path == HEALTH_PATH else 404)
+        self.send_response(self.status if self.path == health.PATH else 404)
         self.end_headers()
+        self.wfile.write(self.body)
 
     def log_message(self, *args):
         pass
@@ -37,6 +42,19 @@ def test_healthcheck_passes_when_the_health_path_answers_even_with_a_proxy_set(s
 def test_healthcheck_fails_when_the_health_path_answers_an_error(server, monkeypatch):
     monkeypatch.setattr(_Health, "status", 503)
     assert cli.main(["healthcheck", "--port", str(server.server_address[1])]) == 1
+
+
+def test_healthcheck_fails_when_the_health_path_answers_another_body(server, monkeypatch):
+    monkeypatch.setattr(_Health, "body", b"<html>proxy page</html>")
+    assert cli.main(["healthcheck", "--port", str(server.server_address[1])]) == 1
+
+
+def test_the_image_probe_imports_no_app_module():
+    listing = "import sys, media_library.health; print(sorted(m for m in sys.modules if m.startswith(HEAVY)))"
+    probe = subprocess.run(
+        [sys.executable, "-I", "-c", f"HEAVY = {HEAVY!r}; {listing}"], capture_output=True, text=True, check=True
+    )
+    assert probe.stdout.strip() == "[]"
 
 
 def test_healthcheck_fails_when_nothing_listens(server):

@@ -5,11 +5,11 @@ from collections.abc import Callable
 import anyio
 from fastapi.responses import PlainTextResponse
 
-from media_library import sources
+from media_library import health, sources
 
 WAIT_SECONDS = 10
 POLL_SECONDS = 0.05
-HEALTH_PATH = "/healthz"
+HEALTH_METHODS = ("GET", "HEAD")
 
 
 class Shares:
@@ -61,8 +61,8 @@ class InFlight:
             app: the wrapped ASGI application.
             shares: HTTP requests handled at once, counted from a complete request head, in total and per key; up to
                 its waiting more of a key wait WAIT_SECONDS for a slot, the rest get 503. Every message a request
-                sends must leave within sources.SEND_SECONDS. A request for HEALTH_PATH gets a constant "ok" without
-                a slot, so a full pool never fails the container healthcheck.
+                sends must leave within sources.SEND_SECONDS. A HEALTH_METHODS request for health.PATH gets a constant
+                health.BODY without a slot, so a full pool never fails the container healthcheck.
             key: the admission key of a request scope.
         """
         self.app, self.shares, self.key = app, shares, key
@@ -76,8 +76,8 @@ class InFlight:
             with anyio.fail_after(sources.SEND_SECONDS):
                 await send(message)
 
-        if scope["path"] == HEALTH_PATH:
-            await PlainTextResponse("ok")(scope, receive, bounded)
+        if scope["path"] == health.PATH and scope["method"] in HEALTH_METHODS:
+            await PlainTextResponse(health.BODY)(scope, receive, bounded)
             return
         key = self.key(scope)
         if not await self.shares.wait(key, WAIT_SECONDS):
