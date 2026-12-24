@@ -44,9 +44,10 @@ allowed = ["github-private-render", "github-public-render"]
         args = ["reuse", "--policy", str(self.policy), "--project", "demo", "--output", str(output)]
         self.assertEqual(cli.main(args), 1)
         self.assertFalse(output.exists())
-        public = self.entry.replace('"private"', '"public"').replace('"github-public-render"', '"github-public-publish"')
+        public = self.entry.replace('"private"', '"public"')
+        public = public.replace('"github-public-render"', '"github-public-publish"')
         self.policy.write_text(self.header + public + 'license_status = "verified"\nrights = "CC0-1.0"\n'
-                               'copyright = "2026 Example"\n')
+                               'copyright = "2026 Kevin Veen-Birkenbach"\n')
         self.assertEqual(cli.main(args), 0)
         data = tomllib.loads(output.read_text())
         self.assertEqual(data["annotations"][0]["SPDX-License-Identifier"], "CC0-1.0")
