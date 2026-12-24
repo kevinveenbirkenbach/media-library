@@ -1,13 +1,13 @@
 ---
-spdx: LicenseRef-All-Rights-Reserved-Kevin-Veen-Birkenbach
-url: https://github.com/kevinveenbirkenbach/media-library/blob/main/pyproject.toml
+spdx: MIT
+url: https://github.com/kevinveenbirkenbach/media-library/blob/main/LICENSE
 rights:
-  commercial_use: false
-  modifications: false
-  distribution: false
-  private_use: false
+  commercial_use: true
+  modifications: true
+  distribution: true
+  private_use: true
   patent_use: false
-  self_host: false
+  self_host: true
   include_copyright: true
   document_changes: false
   disclose_source: false
@@ -16,4 +16,4 @@ rights:
   liability: true
   warranty: true
   trademark_use: false
-  open_source: false
+  open_source: true

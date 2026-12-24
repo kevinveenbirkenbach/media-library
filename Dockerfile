@@ -3,7 +3,7 @@ FROM python:3.12-slim
 ARG APP_UID
 
 WORKDIR /opt/media-library
-COPY pyproject.toml README.md requirements.lock ./
+COPY LICENSE pyproject.toml README.md requirements.lock ./
 COPY src ./src
 RUN : "${APP_UID:?set the APP_UID build arg to the UID and GID the app runs as}" \
   && pip install --no-cache-dir --require-hashes -r requirements.lock \
