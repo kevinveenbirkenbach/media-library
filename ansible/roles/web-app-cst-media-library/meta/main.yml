@@ -2,7 +2,7 @@
 galaxy_info:
   author: Kevin Veen-Birkenbach
   description: "Normed, searchable media collections from local folders and WebDAV shares, served behind OAuth2"
-  license: All rights reserved by Kevin Veen-Birkenbach
+  license: MIT
   company: |
     Kevin Veen-Birkenbach
     https://www.veen.world

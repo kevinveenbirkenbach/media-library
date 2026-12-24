@@ -9,7 +9,7 @@ description = "Normed, searchable media asset collections: package, CLI and web 
 readme = "README.md"
 requires-python = ">=3.11"
 authors = [{ name = "Kevin Veen-Birkenbach", email = "kevin@veen.world" }]
-license = { text = "All rights reserved by Kevin Veen-Birkenbach" }
+license = { text = "MIT" }
 urls = { Homepage = "https://github.com/kevinveenbirkenbach/media-library" }
 
 dependencies = ["defusedxml>=0.7", "jsonschema>=4.23", "license-expression>=30.4"]

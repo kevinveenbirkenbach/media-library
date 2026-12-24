@@ -92,3 +92,7 @@ pip install -e ".[app,dev]"
 pytest
 ruff check .
 ```
+
+## License
+
+The [MIT License](LICENSE) covers the software and its documentation. Media retain their own licenses and permissions.
