@@ -27,51 +27,6 @@ media-library export --from-dvc <movie repo> --mapping mapping.toml --sources <S
 come only from the environment variables a source names (`user_env`, `password_env`); for a Nextcloud public share the
 user is the share token.
 
-### Render segment preflight
-
-`media-library segments` indexes existing sealed media under a trusted local root. Keep the private cache outside
-collections. It stores references, not media copies. Use the same input paths relative to the root on every runner.
-
-```bash
-media-library segments key spec.json
-media-library segments lookup --root library --cache cache spec.json
-# After rendering, testing and sealing on a miss:
-media-library segments add --root library --cache cache spec.json result.json videos/tests/2025-01-01_sample a.mp4 --reuse draft
-media-library segments compose --root library --cache cache "$first_key" "$second_key" "$first_key"
-```
-
-`spec.json` (replace placeholders with lowercase SHA-256 hex):
-
-```json
-{
-  "test": {"version": "1", "sha256": "<test code digest>"},
-  "inputs": {"input.bin": "<input digest>"},
-  "renderer": {"environment_sha256": "<environment digest>"},
-  "parameters": {"seed": 1, "fps": 24},
-  "output": {"format": "mp4", "width": 32, "height": 32},
-  "assertions": ["duration", "dimensions"]
-}
-```
-
-The caller must derive this from the current test and its dependencies, **all** render inputs (including fonts and
-scripts), renderer build, platform, drivers, settings and expected output. Use `{}` only for genuinely empty inputs or
-parameters. `key` hashes `{"schema":1,"scenario":<spec>}` using Python JSON with sorted keys, compact separators,
-ASCII escapes and no non-finite numbers. Array order and numeric representation matter. `key` alone is not a hit.
-
-A trusted test runner supplies `result.json` **only on success**, binding the key and actual output digest to an exact
-set of boolean passes: `{"key":"<scenario key>","sha256":"<media digest>","passed":{"duration":true,"dimensions":true}}`.
-`lookup` exits zero with JSON only after checking the scenario, evidence, input and media bytes, collection metadata
-and sums. Treat any error as no hit. Never bypass required CI checks. This is not a signature, a distributed lock,
-a renderer or a permission grant. Coordinate concurrent render jobs separately and check current usage permissions.
-
-The immutable `key-<key>` file points to `manifest-<sha256>.json` (schema 1, scenario, result and segment record
-hash). `segment-<media sha256>.json` retains the collection folder, item, source, creator, rights, tags and repeated
-`--reuse` marks. Identical writes are idempotent; conflicting records fail rather than overwrite provenance. Repair
-corrupt storage separately. `compose` returns the ordered key list, a scenario-to-media digest map and one segment
-per digest; repeated references keep their positions. Python: `media_library.segments.scenario_key(spec)` and
-`Inventory(root, cache).lookup(spec)`, `.add(spec, folder, path, reuse, result)` or `.compose(keys)` with `Path`
-roots. Missing files raise `OSError`; invalid evidence raises `ValueError`.
-
 ## Web app
 
 Search, filters, previews and metadata editing. Settings:
@@ -129,6 +84,51 @@ ML_PORT=8080 ML_UID=10001 ML_LIBRARY=/path/to/library docker compose up --build
 
 The app runs in the host's network and listens on `127.0.0.1:$ML_PORT` only, because every request is
 `administrator` here; host networking needs Docker Engine on Linux. WebDAV credentials go into `.env` (git-ignored).
+
+## Render segment preflight
+
+`media-library segments` indexes existing sealed media under a trusted local root. Keep the private cache outside
+collections. It stores references, not media copies. Use the same input paths relative to the root on every runner.
+
+```bash
+media-library segments key spec.json
+media-library segments lookup --root library --cache cache spec.json
+# After rendering, testing and sealing on a miss:
+media-library segments add --root library --cache cache spec.json result.json videos/tests/2025-01-01_sample a.mp4 --reuse draft
+media-library segments compose --root library --cache cache "$first_key" "$second_key" "$first_key"
+```
+
+`spec.json` (replace placeholders with lowercase SHA-256 hex):
+
+```json
+{
+  "test": {"version": "1", "sha256": "<test code digest>"},
+  "inputs": {"input.bin": "<input digest>"},
+  "renderer": {"environment_sha256": "<environment digest>"},
+  "parameters": {"seed": 1, "fps": 24},
+  "output": {"format": "mp4", "width": 32, "height": 32},
+  "assertions": ["duration", "dimensions"]
+}
+```
+
+The caller must derive this from the current test and its dependencies, **all** render inputs (including fonts and
+scripts), renderer build, platform, drivers, settings and expected output. Use `{}` only for genuinely empty inputs or
+parameters. `key` hashes `{"schema":1,"scenario":<spec>}` using Python JSON with sorted keys, compact separators,
+ASCII escapes and no non-finite numbers. Array order and numeric representation matter. `key` alone is not a hit.
+
+A trusted test runner supplies `result.json` **only on success**, binding the key and actual output digest to an exact
+set of boolean passes: `{"key":"<scenario key>","sha256":"<media digest>","passed":{"duration":true,"dimensions":true}}`.
+`lookup` exits zero with JSON only after checking the scenario, evidence, input and media bytes, collection metadata
+and sums. Treat any error as no hit. Never bypass required CI checks. This is not a signature, a distributed lock,
+a renderer or a permission grant. Coordinate concurrent render jobs separately and check current usage permissions.
+
+The immutable `key-<key>` file points to `manifest-<sha256>.json` (schema 1, scenario, result and segment record
+hash). `segment-<media sha256>.json` retains the collection folder, item, source, creator, rights, tags and repeated
+`--reuse` marks. Identical writes are idempotent; conflicting records fail rather than overwrite provenance. Repair
+corrupt storage separately. `compose` returns the ordered key list, a scenario-to-media digest map and one segment
+per digest; repeated references keep their positions. Python: `media_library.collection.segments.scenario_key(spec)` and
+`Inventory(root, cache).lookup(spec)`, `.add(spec, (folder, path), reuse, result)` or `.compose(keys)` with `Path`
+roots. Missing files raise `OSError`; invalid evidence raises `ValueError`.
 
 ## Development
 

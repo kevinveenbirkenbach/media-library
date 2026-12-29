@@ -4,8 +4,8 @@ import tempfile
 from pathlib import Path
 
 from media_library import collection
+from media_library.collection.segments import identity
 from media_library.paths import read_beneath, safe
-from media_library.segments.identity import canonical, checksum, digest, scenario_key, verify_result
 
 
 def _read(root, name):
@@ -50,19 +50,22 @@ class Inventory:
         self.cache = cache
 
     def _verify(self, spec, key, result, item):
-        verify_result(spec, key, result, item["sha256"], item["reuse"])
+        identity.verify_result(spec, key, result, item["sha256"], item["reuse"])
         for path, expected in spec["inputs"].items():
             if collection.digest(self.root, path)[0] != expected:
                 raise ValueError("changed render input")
 
-    def add(self, spec, folder, path, reuse, result):
-        key = scenario_key(spec)
+    def add(self, spec, location, reuse, result):
+        folder, path = location
+        key = identity.scenario_key(spec)
         item = _media(self.root, folder, path, reuse)
         self._verify(spec, key, result, item)
-        record = canonical(item)
-        manifest = canonical({"schema": 1, "scenario": spec, "result": result, "segment": checksum(record)})
+        record = identity.canonical(item)
+        manifest = identity.canonical({
+            "schema": 1, "scenario": spec, "result": result, "segment": identity.checksum(record),
+        })
         index = f"key-{key}"
-        pointer = checksum(manifest).encode()
+        pointer = identity.checksum(manifest).encode()
         if (self.cache / index).exists() and _read(self.cache, index) != pointer:
             raise ValueError("scenario already bound")
         _publish(self.cache, f"segment-{item['sha256']}.json", record)
@@ -71,26 +74,26 @@ class Inventory:
         return key
 
     def _resolve(self, key):
-        pointer = digest(_read(self.cache, f"key-{digest(key)}").decode())
+        pointer = identity.digest(_read(self.cache, f"key-{identity.digest(key)}").decode())
         data = _read(self.cache, f"manifest-{pointer}.json")
-        if checksum(data) != pointer:
+        if identity.checksum(data) != pointer:
             raise ValueError("changed manifest")
         manifest = json.loads(data)
         spec, result = manifest["scenario"], manifest["result"]
-        if manifest["schema"] != 1 or scenario_key(spec) != key:
+        if manifest["schema"] != 1 or identity.scenario_key(spec) != key:
             raise ValueError("wrong scenario")
-        record = _read(self.cache, f"segment-{digest(result['sha256'])}.json")
-        if checksum(record) != manifest["segment"]:
+        record = _read(self.cache, f"segment-{identity.digest(result['sha256'])}.json")
+        if identity.checksum(record) != manifest["segment"]:
             raise ValueError("changed segment record")
         item = json.loads(record)
         self._verify(spec, key, result, item)
         current = _media(self.root, item["folder"], item["path"], item["reuse"])
-        if canonical(current) != record:
+        if identity.canonical(current) != record:
             raise ValueError("changed segment metadata")
         return {"key": key, "manifest": pointer, "result": result, "segment": item}
 
     def lookup(self, spec):
-        return self._resolve(scenario_key(spec))
+        return self._resolve(identity.scenario_key(spec))
 
     def compose(self, keys):
         order = list(keys)

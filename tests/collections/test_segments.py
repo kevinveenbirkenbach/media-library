@@ -3,7 +3,8 @@ import json
 
 import pytest
 
-from media_library import cli, collection, segments
+from media_library import cli, collection
+from media_library.collection import segments
 
 META = {"title": "Test", "creator": ["Example"], "date": "2025-01-01", "rights": "CC0-1.0",
         "source": "fixture", "tags": ["draft"]}
@@ -22,7 +23,7 @@ def spec(seed):
     return {**SPEC, "parameters": {"fps": 24, "seed": seed}}
 
 
-def evidence(data=b"abc", seed=1):
+def evidence(data, seed):
     return {"sha256": hashlib.sha256(data).hexdigest(), "key": segments.scenario_key(spec(seed)),
             "passed": dict.fromkeys(SPEC["assertions"], True)}
 
@@ -53,16 +54,16 @@ def library(tmp_path):
     return segments.Inventory(tmp_path, tmp_path / "cache")
 
 
-def add(library, seed=1, path="a.mp4"):
+def add(library, seed, path):
     result = evidence(b"abc" if path == "a.mp4" else b"def", seed)
-    return library.add(spec(seed), FOLDER, path, ["review"], result)
+    return library.add(spec(seed), (FOLDER, path), ["review"], result)
 
 
 def test_order_and_content_deduplication(library):
-    a = add(library)
-    assert add(library) == a
+    a = add(library, 1, "a.mp4")
+    assert add(library, 1, "a.mp4") == a
     b = add(library, 2, "b.mp4")
-    alias = add(library, 3)
+    alias = add(library, 3, "a.mp4")
     scene = library.compose([b, alias, a, b])
     assert scene["order"] == [b, alias, a, b]
     assert scene["scenarios"][alias] == scene["scenarios"][a]
@@ -76,15 +77,15 @@ def test_order_and_content_deduplication(library):
     with pytest.raises(ValueError):
         add(library, 1, "b.mp4")
     with pytest.raises(ValueError):
-        library.add(spec(4), FOLDER, "a.mp4", ["different"], evidence(seed=4))
+        library.add(spec(4), (FOLDER, "a.mp4"), ["different"], evidence(b"abc", 4))
 
 
 def test_verify_on_add_and_each_hit(library, tmp_path):
-    key = add(library)
+    key = add(library, 1, "a.mp4")
     folder = tmp_path / FOLDER
     (folder / "a.mp4").write_bytes(b"xyz")
     with pytest.raises(ValueError):
-        add(library, 2)
+        add(library, 2, "a.mp4")
     with pytest.raises(ValueError):
         library.compose([key])
     (folder / "a.mp4").write_bytes(b"abc")
@@ -97,7 +98,7 @@ def test_cli_round_trip_and_miss(library, tmp_path, capsys):
     spec = tmp_path / "spec.json"
     spec.write_text(json.dumps(SPEC))
     proof = tmp_path / "proof.json"
-    proof.write_text(json.dumps(evidence()))
+    proof.write_text(json.dumps(evidence(b"abc", 1)))
     opts = ["--root", str(tmp_path), "--cache", str(tmp_path / "cache")]
     assert cli.main(["segments", "add", *opts, str(spec), str(proof), FOLDER, "a.mp4",
                      "--reuse", "review"]) == 0
@@ -110,16 +111,16 @@ def test_cli_round_trip_and_miss(library, tmp_path, capsys):
 
 @pytest.mark.parametrize("bad", [False, 1, "true", None])
 def test_requires_all_passes(library, bad):
-    result = evidence()
+    result = evidence(b"abc", 1)
     result["passed"]["duration"] = bad
     with pytest.raises(ValueError):
-        library.add(SPEC, FOLDER, "a.mp4", [], result)
+        library.add(SPEC, (FOLDER, "a.mp4"), [], result)
     with pytest.raises(FileNotFoundError):
         library.lookup(SPEC)
 
 
 def test_stale_input_or_corrupt_manifest_is_not_a_hit(library, tmp_path):
-    key = add(library)
+    key = add(library, 1, "a.mp4")
     assert library.lookup(SPEC)["key"] == key
     (tmp_path / "input.bin").write_bytes(b"other")
     with pytest.raises(ValueError):
@@ -131,7 +132,7 @@ def test_stale_input_or_corrupt_manifest_is_not_a_hit(library, tmp_path):
     with pytest.raises(ValueError):
         library.lookup(SPEC)
     with pytest.raises(ValueError):
-        add(library)
+        add(library, 1, "a.mp4")
 
 
 @pytest.mark.parametrize("field, value", [
@@ -144,16 +145,17 @@ def test_stale_input_or_corrupt_manifest_is_not_a_hit(library, tmp_path):
     ("assertions", ["duration"]),
 ])
 def test_every_identity_component_invalidates_hit(library, field, value):
-    add(library)
+    add(library, 1, "a.mp4")
     with pytest.raises(FileNotFoundError):
         library.lookup({**SPEC, field: value})
 
 
 def test_wrong_proof_or_missing_asset(library, tmp_path):
-    for result in (evidence(b"wrong"), evidence(seed=2), {**evidence(), "passed": {"duration": True}}):
+    partial = {**evidence(b"abc", 1), "passed": {"duration": True}}
+    for result in (evidence(b"wrong", 1), evidence(b"abc", 2), partial):
         with pytest.raises(ValueError):
-            library.add(SPEC, FOLDER, "a.mp4", [], result)
-    add(library)
+            library.add(SPEC, (FOLDER, "a.mp4"), [], result)
+    add(library, 1, "a.mp4")
     (tmp_path / FOLDER / "a.mp4").unlink()
     with pytest.raises(FileNotFoundError):
         library.lookup(SPEC)

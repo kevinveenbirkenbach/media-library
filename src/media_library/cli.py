@@ -77,7 +77,7 @@ def _healthcheck(args: argparse.Namespace) -> int:
 
 
 def _parser() -> argparse.ArgumentParser:
-    from media_library import segments
+    from media_library.collection import segments
 
     parser = argparse.ArgumentParser(prog="media-library")
     commands = parser.add_subparsers(dest="command", required=True)

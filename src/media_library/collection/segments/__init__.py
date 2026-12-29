@@ -2,8 +2,8 @@ import json
 import sys
 from pathlib import Path
 
-from media_library.segments.identity import scenario_key
-from media_library.segments.inventory import Inventory
+from media_library.collection.segments.identity import scenario_key
+from media_library.collection.segments.inventory import Inventory
 
 __all__ = ["Inventory", "register", "scenario_key"]
 
@@ -28,7 +28,7 @@ def _execute(args):
     spec = _load(args.spec)
     if args.action == "lookup":
         return inventory.lookup(spec)
-    key = inventory.add(spec, args.folder, args.path, args.reuse, _load(args.result))
+    key = inventory.add(spec, (args.folder, args.path), args.reuse, _load(args.result))
     return {"key": key}
 
 
