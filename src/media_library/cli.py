@@ -5,7 +5,7 @@ import os
 import sys
 from pathlib import Path
 
-from media_library import collection, export, index, sources
+from media_library import collection, export, index, sources, usage
 
 
 def serve_allowed(host: str, environ: dict) -> bool:
@@ -109,6 +109,7 @@ def _parser() -> argparse.ArgumentParser:
     healthcheck = commands.add_parser("healthcheck", help="exit 0 when the app on loopback answers its health path")
     healthcheck.add_argument("--port", type=int, required=True)
     healthcheck.set_defaults(run=_healthcheck)
+    usage.register(commands)
     return parser
 
 
