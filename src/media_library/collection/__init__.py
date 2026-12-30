@@ -36,7 +36,8 @@ def schema() -> dict:
 
 @cache
 def spdx_ids() -> frozenset[str]:
-    return frozenset(symbol.key for symbol in get_spdx_licensing().known_symbols.values())
+    return frozenset(symbol.key for symbol in get_spdx_licensing().known_symbols.values()
+                     if not symbol.is_exception and not symbol.key.startswith("LicenseRef-"))
 
 
 def rights_valid(rights: str) -> bool:

@@ -1,5 +1,6 @@
 import json
 import re
+import sys
 import tomllib
 from pathlib import Path
 
@@ -12,6 +13,36 @@ TARGETS = {
     "public": ("local", "github-private", "github-public"),
 }
 PURPOSES = {"rendering": "render", "publication": "publish", "training": "train"}
+POLICY_KEYS = {"version", "default", "project", "source_root", "asset"}
+ASSET_KEYS = {"path", "sha256", "classification", "allowed", "parents", "revoked", "license_status", "rights",
+              "copyright"}
+ERRORS = (ValueError, KeyError, TypeError, OSError, RecursionError)
+
+
+class Refused(ValueError):
+    pass
+
+
+class Revoked(Refused):
+    pass
+
+
+def refuse(command, error):
+    if isinstance(error, Refused):
+        reason = str(error)
+    elif isinstance(error, FileExistsError):
+        reason = "the output file already exists"
+    elif isinstance(error, OSError):
+        reason = "the policy, an asset or the output cannot be opened"
+    else:
+        reason = "the policy is malformed or incomplete"
+    print(f"{command}: {reason}", file=sys.stderr)
+    return 1
+
+
+def known(table, keys):
+    if not isinstance(table, dict) or table.keys() - keys:
+        raise Refused("the policy holds an unknown key")
 
 
 def register(commands):
@@ -32,11 +63,14 @@ def register(commands):
 def load(args):
     with args.policy.open("rb") as stream:
         data = tomllib.load(stream)
+    known(data, POLICY_KEYS)
     if type(data["version"]) is not int or data["version"] != 1 or data["default"] != "deny":
-        raise ValueError("unsupported policy")
+        raise Refused("the policy version or default is not supported")
     root = Path(data["source_root"])
-    if not root.is_absolute() or not args.project or data["project"] != args.project:
-        raise ValueError("invalid scope")
+    if not root.is_absolute():
+        raise Refused("source_root is not absolute")
+    if not args.project or data["project"] != args.project:
+        raise Refused("the policy belongs to another project")
     return root, parse_entries(data)
 
 
@@ -44,27 +78,40 @@ def parse_entries(data):
     entries = {}
     hashes = set()
     for item in data["asset"]:
+        known(item, ASSET_KEYS)
+        if type(item.get("revoked", False)) is not bool:
+            raise Refused("revoked is neither true nor false")
         name = safe(item["path"])
         digest = item["sha256"]
         if name != item["path"] or name in entries or digest in hashes or not re.fullmatch("[0-9a-f]{64}", digest):
-            raise ValueError("ambiguous asset")
+            raise Refused("an asset path or checksum is invalid or listed twice")
         entries[name] = item
         hashes.add(digest)
     return entries
 
 
-def verify(root, entries, name, use, active):
+def permit(item, use):
     target, purpose = use
-    item = entries[name]
-    if name in active or item.get("revoked", False) is not False or target not in TARGETS[item["classification"]]:
-        raise ValueError("restricted asset")
+    if item.get("revoked", False):
+        raise Revoked("the asset or a parent is revoked")
+    if target not in TARGETS[item["classification"]]:
+        raise Refused("the classification forbids this target")
     allowed = item["allowed"]
     if not isinstance(allowed, list) or f"{target}-{purpose}" not in allowed:
-        raise ValueError("missing grant")
+        raise Refused("no grant for this target and purpose")
     if target == "github-public" and item.get("license_status") != "verified":
-        raise ValueError("unverified license")
+        raise Refused("the license is not verified")
+
+
+def verify(root, entries, name, use, active):
+    if name not in entries:
+        raise Refused("the asset or a parent is not listed")
+    if name in active:
+        raise Refused("the parents form a circle")
+    item = entries[name]
+    permit(item, use)
     if collection.digest(root, name)[0] != item["sha256"]:
-        raise ValueError("changed file")
+        raise Refused("the file differs from its recorded checksum")
     for parent in parent_names(item):
         verify(root, entries, parent, use, active | {name})
 
@@ -72,17 +119,20 @@ def verify(root, entries, name, use, active):
 def parent_names(item):
     parents = item.get("parents", [])
     if not isinstance(parents, list):
-        raise ValueError("invalid parents")
+        raise Refused("parents is not a list")
     return parents
 
 
 def check_use(args):
     try:
         root, entries = load(args)
-        name = args.file.absolute().relative_to(root).as_posix()
+        file = args.file.absolute()
+        if not file.is_relative_to(root):
+            raise Refused("the file is outside source_root")
+        name = file.relative_to(root).as_posix()
         verify(root, entries, name, (args.target, PURPOSES[args.purpose]), set())
-    except (ValueError, KeyError, TypeError, OSError, RecursionError):
-        return 1
+    except ERRORS as error:
+        return refuse("check-use", error)
     return 0
 
 
@@ -90,26 +140,32 @@ def annotation(name, item):
     rights = item["rights"]
     notice = item["copyright"]
     if not re.fullmatch(r"[a-zA-Z0-9._/-]+", name) or rights not in collection.spdx_ids():
-        raise ValueError("unsafe pattern or unknown license")
+        raise Refused("a public asset has an unsafe path or no SPDX license")
     if not isinstance(notice, str) or not notice.strip() or not notice.isprintable():
-        raise ValueError("invalid copyright")
+        raise Refused("a public asset has no valid copyright notice")
     return (f'\n[[annotations]]\npath = "{name}"\nprecedence = "aggregate"\n'
             f'SPDX-FileCopyrightText = {json.dumps(notice, ensure_ascii=False)}\n'
             f'SPDX-License-Identifier = "{rights}"\n')
 
 
+def annotations(root, entries):
+    for name, item in sorted(entries.items()):
+        if item["classification"] != "public" or "github-public-publish" not in item["allowed"]:
+            continue
+        try:
+            verify(root, entries, name, ("github-public", "publish"), set())
+        except Revoked:
+            continue
+        yield annotation(name, item)
+
+
 def export_reuse(args):
     try:
-        root, entries = load(args)
-        blocks = []
-        for name, item in sorted(entries.items()):
-            if item["classification"] == "public" and "github-public-publish" in item["allowed"]:
-                verify(root, entries, name, ("github-public", "publish"), set())
-                blocks.append(annotation(name, item))
+        blocks = list(annotations(*load(args)))
         if not blocks:
-            return 1
+            raise Refused("no public asset may be published")
         with args.output.open("x", encoding="utf-8") as output:
             output.write("version = 1\n" + "".join(blocks))
-    except (ValueError, KeyError, TypeError, OSError, RecursionError):
-        return 1
+    except ERRORS as error:
+        return refuse("reuse", error)
     return 0

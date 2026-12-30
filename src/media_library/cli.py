@@ -77,8 +77,11 @@ def _healthcheck(args: argparse.Namespace) -> int:
 
 
 def _parser() -> argparse.ArgumentParser:
+    from media_library.collection import segments
+
     parser = argparse.ArgumentParser(prog="media-library")
     commands = parser.add_subparsers(dest="command", required=True)
+    segments.register(commands)
     validate = commands.add_parser("validate", help="check collection folders against collection.json and SHA256SUMS")
     validate.add_argument("folders", nargs="+", type=Path)
     validate.set_defaults(run=_validate)

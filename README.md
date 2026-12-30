@@ -54,8 +54,11 @@ revoked = false
 Targets: `local`, `github-private`, `github-public`. Classes `local-only`, `private`, `public` cap those targets
 in that order. Purposes `rendering`, `publication`, `training` require the corresponding `-render`, `-publish`,
 `-train` grant. Every parent path must pass the same check. Remove grants or set `revoked = true` to withdraw.
+Any key other than those shown, `license_status`, `rights` and `copyright` is refused, so a typing error cannot
+pass as a withdrawal. A refusal exits with 1 and names its reason on stderr without quoting the policy.
 A public target additionally requires `license_status = "verified"`. The REUSE command writes a new annotation
 file for explicitly public `github-public-publish` entries with an SPDX ID in `rights` and a `copyright` notice.
+Revoked entries and everything derived from them are left out.
 Review notices before publishing; supply the matching license texts separately and run `reuse lint`.
 
 These are opt-in preflight commands, not access controls. Verify the destination independently, reject all nonzero
@@ -118,6 +121,62 @@ ML_PORT=8080 ML_UID=10001 ML_LIBRARY=/path/to/library docker compose up --build
 
 The app runs in the host's network and listens on `127.0.0.1:$ML_PORT` only, because every request is
 `administrator` here; host networking needs Docker Engine on Linux. WebDAV credentials go into `.env` (git-ignored).
+
+## Render segment preflight
+
+`media-library segments` indexes existing sealed media under a trusted local root. Keep the private cache outside
+collections. It stores references, not media copies. Use the same input paths relative to the root on every runner.
+
+```bash
+media-library segments key spec.json
+media-library segments lookup --root library --cache cache spec.json
+# After rendering, testing and sealing on a miss:
+media-library segments add --root library --cache cache spec.json result.json videos/tests/2025-01-01_sample a.mp4 --reuse draft
+media-library segments compose --root library --cache cache "$first_key" "$second_key" "$first_key"
+```
+
+`spec.json` (replace placeholders with lowercase SHA-256 hex):
+
+```json
+{
+  "test": {"version": "1", "sha256": "<test code digest>"},
+  "inputs": {"input.bin": "<input digest>"},
+  "renderer": {"environment_sha256": "<environment digest>"},
+  "parameters": {"seed": 1, "fps": 24},
+  "output": {"format": "mp4", "width": 32, "height": 32},
+  "assertions": ["duration", "dimensions"]
+}
+```
+
+The caller must derive this from the current test and its dependencies, **all** render inputs (including fonts and
+scripts), renderer build, platform, drivers, settings and expected output. Use `{}` only for genuinely empty inputs or
+parameters. `key` hashes `{"schema":1,"scenario":<spec>}` using Python JSON with sorted keys, compact separators,
+ASCII escapes and no non-finite numbers. Array order and numeric representation matter. `key` alone is not a hit.
+
+A trusted test runner supplies `result.json` **only on success**, binding the key and actual output digest to an exact
+set of boolean passes: `{"key":"<scenario key>","sha256":"<media digest>","passed":{"duration":true,"dimensions":true}}`.
+`lookup` exits zero with JSON only after checking the scenario, evidence, input and media bytes, collection metadata
+and sums. Treat any error as no hit. Never bypass required CI checks. This is not a signature, a distributed lock,
+a renderer or a permission grant. Coordinate concurrent render jobs separately and check current usage permissions.
+
+The `key-<key>` file points to `manifest-<sha256>.json` (schema 1, scenario, result and segment record hash).
+`segment-<record sha256>.json` retains the collection folder, item, source, creator, rights, tags and repeated
+`--reuse` marks. Both are named after their own content, so the same media may be recorded with another folder or other
+marks. `compose` returns the ordered key list, a scenario-to-record map and one segment per record; repeated references
+keep their positions.
+
+Identical writes are idempotent. `add` replaces the result of a key only when the stored one no longer verifies: the
+media changed, moved or disappeared, or its collection was sealed again with other metadata. While the stored result
+still verifies, other bytes, another folder or other `--reuse` marks for the same key are a conflict. To replace it on
+purpose, delete `key-<key>` and add again. When a record itself is damaged (`immutable cache record differs`), delete
+that `manifest-` or `segment-` file and add again.
+
+**Keep the cache private.** It stores folder names, source, creator, tags and the whole specification with its input
+paths. Never put it into a public repository, a public CI cache or an artifact.
+
+Python: `media_library.collection.segments.scenario_key(spec)` and
+`Inventory(root, cache).lookup(spec)`, `.add(spec, (folder, path), reuse, result)` or `.compose(keys)` with `Path`
+roots. Missing files raise `OSError`; invalid evidence raises `ValueError`.
 
 ## Development
 
