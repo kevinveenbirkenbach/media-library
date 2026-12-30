@@ -27,6 +27,40 @@ media-library export --from-dvc <movie repo> --mapping mapping.toml --sources <S
 come only from the environment variables a source names (`user_env`, `password_env`); for a Nextcloud public share the
 user is the share token.
 
+## Offline usage checks
+
+Keep a trusted policy outside the repository and outside any shared collection. Supply the actual target and project:
+
+```bash
+media-library check-use /srv/assets/item.jpg --policy /private/assets.toml --project demo \
+  --target github-private --purpose rendering
+media-library reuse --policy /private/assets.toml --project demo --output REUSE.toml
+```
+
+```toml
+version = 1
+default = "deny"
+project = "demo"
+source_root = "/srv/assets"
+[[asset]]
+path = "item.jpg"
+sha256 = "replace with the file's lowercase SHA-256 digest"
+classification = "private"
+allowed = ["local-render", "github-private-render"]
+parents = []
+revoked = false
+```
+
+Targets: `local`, `github-private`, `github-public`. Classes `local-only`, `private`, `public` cap those targets
+in that order. Purposes `rendering`, `publication`, `training` require the corresponding `-render`, `-publish`,
+`-train` grant. Every parent path must pass the same check. Remove grants or set `revoked = true` to withdraw.
+A public target additionally requires `license_status = "verified"`. The REUSE command writes a new annotation
+file for explicitly public `github-public-publish` entries with an SPDX ID in `rights` and a `copyright` notice.
+Review notices before publishing; supply the matching license texts separately and run `reuse lint`.
+
+These are opt-in preflight commands, not access controls. Verify the destination independently, reject all nonzero
+exits and upload only the exact checked bytes. Neither command changes existing exports or web permissions.
+
 ## Web app
 
 Search, filters, previews and metadata editing. Settings:
