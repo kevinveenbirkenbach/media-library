@@ -1,4 +1,6 @@
+import contextlib
 import hashlib
+import io
 import tempfile
 import tomllib
 import unittest
@@ -24,9 +26,41 @@ allowed = ["github-private-render", "github-public-render"]
 '''
         self.policy.write_text(self.header + self.entry)
 
-    def check(self, target):
-        return cli.main(["check-use", str(self.file), "--policy", str(self.policy), "--project", "demo",
-                         "--target", target, "--purpose", "rendering"])
+    def check(self, target, purpose="rendering", project="demo"):
+        return cli.main(["check-use", str(self.file), "--policy", str(self.policy), "--project", project,
+                         "--target", target, "--purpose", purpose])
+
+    def refused(self, reason, *args, **kwargs):
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(self.check(*args, **kwargs), 1)
+        self.assertEqual(stderr.getvalue(), f"check-use: {reason}\n")
+
+    def test_refuses_another_project(self):
+        self.refused("the policy belongs to another project", "github-private", project="other")
+
+    def test_refuses_another_purpose(self):
+        self.refused("no grant for this target and purpose", "github-private", purpose="publication")
+
+    def test_refuses_an_unverified_license(self):
+        self.policy.write_text(self.header + self.entry.replace('"private"', '"public"'))
+        self.refused("the license is not verified", "github-public")
+
+    def test_refuses_an_ambiguous_path(self):
+        self.policy.write_text(self.header + self.entry.replace('"item.jpg"', '"./item.jpg"'))
+        self.refused("an asset path or checksum is invalid or listed twice", "github-private")
+
+    def test_refuses_a_file_outside_the_root(self):
+        self.file = self.root.parent / "item.jpg"
+        self.refused("the file is outside source_root", "github-private")
+
+    def test_refuses_unknown_keys_without_quoting_them(self):
+        for text in (self.header + self.entry + "revoke = true\n", "secret = 1\n" + self.header + self.entry):
+            self.policy.write_text(text)
+            self.refused("the policy holds an unknown key", "github-private")
+
+    def test_malformed_policy_is_not_quoted(self):
+        self.policy.write_text(self.header + "secret")
+        self.refused("the policy is malformed or incomplete", "github-private")
 
     def test_private(self):
         self.assertEqual(self.check("github-private"), 0)
@@ -52,6 +86,30 @@ allowed = ["github-private-render", "github-public-render"]
         data = tomllib.loads(output.read_text())
         self.assertEqual(data["annotations"][0]["SPDX-License-Identifier"], "CC0-1.0")
         self.assertEqual(cli.main(args), 1)
+
+    def reuse(self, text):
+        output = self.root / "REUSE.toml"
+        output.unlink(missing_ok=True)
+        self.policy.write_text(self.header + text)
+        code = cli.main(["reuse", "--policy", str(self.policy), "--project", "demo", "--output", str(output)])
+        return [row["path"] for row in tomllib.loads(output.read_text())["annotations"]] if code == 0 else code
+
+    def public(self, name, data, rights="CC0-1.0"):
+        (self.root / name).write_bytes(data)
+        return (f'[[asset]]\npath = "{name}"\nsha256 = "{hashlib.sha256(data).hexdigest()}"\n'
+                'classification = "public"\nallowed = ["github-public-publish"]\nlicense_status = "verified"\n'
+                f'rights = "{rights}"\ncopyright = "2026 Example"\n')
+
+    def test_reuse_refuses_names_that_are_no_license(self):
+        self.assertEqual(self.reuse(self.public("a.jpg", b"a", "MIT")), ["a.jpg"])
+        for rights in ("Classpath-exception-2.0", "LicenseRef-scancode-unknown"):
+            self.assertEqual(self.reuse(self.public("a.jpg", b"a", rights)), 1)
+
+    def test_reuse_leaves_out_revoked_assets_and_their_children(self):
+        revoked = self.public("a.jpg", b"a") + "revoked = true\n"
+        child = self.public("b.jpg", b"b") + 'parents = ["a.jpg"]\n'
+        self.assertEqual(self.reuse(revoked + child + self.public("c.jpg", b"c")), ["c.jpg"])
+        self.assertEqual(self.reuse(revoked), 1)
 
     def test_ancestor(self):
         child = self.root / "derived.jpg"

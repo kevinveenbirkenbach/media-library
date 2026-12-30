@@ -76,8 +76,56 @@ def test_order_and_content_deduplication(library):
     assert item["path"] == "a.mp4"
     with pytest.raises(ValueError):
         add(library, 1, "b.mp4")
+    marked = library.add(spec(4), (FOLDER, "a.mp4"), ["different"], evidence(b"abc", 4))
+    assert library.lookup(spec(4))["segment"]["reuse"] == ["different"]
+    assert library.lookup(spec(1))["segment"]["reuse"] == ["review"]
+    assert len(library.compose([a, marked])["segments"]) == 2
+
+
+def test_valid_binding_conflicts_until_its_key_is_deleted(library, tmp_path):
+    key = add(library, 1, "a.mp4")
+    second = "videos/tests/2025-01-02_copy"
+    (tmp_path / second).mkdir()
+    (tmp_path / second / "a.mp4").write_bytes(b"abc")
+    collection.seal(tmp_path / second, META)
+    for location, reuse in (((second, "a.mp4"), ["review"]), ((FOLDER, "a.mp4"), ["different"])):
+        with pytest.raises(ValueError, match="still verifies"):
+            library.add(SPEC, location, reuse, evidence(b"abc", 1))
+    assert library.lookup(SPEC)["segment"]["folder"] == FOLDER
+    (tmp_path / "cache" / f"key-{key}").unlink()
+    library.add(SPEC, (second, "a.mp4"), ["review"], evidence(b"abc", 1))
+    assert library.lookup(SPEC)["segment"]["folder"] == second
+
+
+def test_new_bytes_replace_a_stale_binding(library, tmp_path):
+    key = add(library, 1, "a.mp4")
+    (tmp_path / FOLDER / "a.mp4").write_bytes(b"new")
+    collection.seal(tmp_path / FOLDER, META)
     with pytest.raises(ValueError):
-        library.add(spec(4), (FOLDER, "a.mp4"), ["different"], evidence(b"abc", 4))
+        library.lookup(SPEC)
+    with pytest.raises(ValueError):
+        library.add(SPEC, (FOLDER, "a.mp4"), ["review"], evidence(b"abc", 1))
+    assert library.add(SPEC, (FOLDER, "a.mp4"), ["review"], evidence(b"new", 1)) == key
+    assert library.lookup(SPEC)["result"] == evidence(b"new", 1)
+
+
+def test_new_tags_replace_a_stale_binding(library, tmp_path):
+    add(library, 1, "a.mp4")
+    collection.seal(tmp_path / FOLDER, {**META, "tags": ["final"]})
+    with pytest.raises(ValueError):
+        library.lookup(SPEC)
+    add(library, 1, "a.mp4")
+    assert library.lookup(SPEC)["segment"]["tags"] == ["final"]
+
+
+def test_moved_folder_replaces_a_stale_binding(library, tmp_path):
+    add(library, 1, "a.mp4")
+    moved = "videos/tests/2025-01-02_moved"
+    (tmp_path / FOLDER).rename(tmp_path / moved)
+    with pytest.raises(FileNotFoundError):
+        library.lookup(SPEC)
+    library.add(SPEC, (moved, "a.mp4"), ["review"], evidence(b"abc", 1))
+    assert library.lookup(SPEC)["segment"]["folder"] == moved
 
 
 def test_verify_on_add_and_each_hit(library, tmp_path):

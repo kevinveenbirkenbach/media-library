@@ -54,8 +54,11 @@ revoked = false
 Targets: `local`, `github-private`, `github-public`. Classes `local-only`, `private`, `public` cap those targets
 in that order. Purposes `rendering`, `publication`, `training` require the corresponding `-render`, `-publish`,
 `-train` grant. Every parent path must pass the same check. Remove grants or set `revoked = true` to withdraw.
+Any key other than those shown, `license_status`, `rights` and `copyright` is refused, so a typing error cannot
+pass as a withdrawal. A refusal exits with 1 and names its reason on stderr without quoting the policy.
 A public target additionally requires `license_status = "verified"`. The REUSE command writes a new annotation
 file for explicitly public `github-public-publish` entries with an SPDX ID in `rights` and a `copyright` notice.
+Revoked entries and everything derived from them are left out.
 Review notices before publishing; supply the matching license texts separately and run `reuse lint`.
 
 These are opt-in preflight commands, not access controls. Verify the destination independently, reject all nonzero
@@ -156,11 +159,22 @@ set of boolean passes: `{"key":"<scenario key>","sha256":"<media digest>","passe
 and sums. Treat any error as no hit. Never bypass required CI checks. This is not a signature, a distributed lock,
 a renderer or a permission grant. Coordinate concurrent render jobs separately and check current usage permissions.
 
-The immutable `key-<key>` file points to `manifest-<sha256>.json` (schema 1, scenario, result and segment record
-hash). `segment-<media sha256>.json` retains the collection folder, item, source, creator, rights, tags and repeated
-`--reuse` marks. Identical writes are idempotent; conflicting records fail rather than overwrite provenance. Repair
-corrupt storage separately. `compose` returns the ordered key list, a scenario-to-media digest map and one segment
-per digest; repeated references keep their positions. Python: `media_library.collection.segments.scenario_key(spec)` and
+The `key-<key>` file points to `manifest-<sha256>.json` (schema 1, scenario, result and segment record hash).
+`segment-<record sha256>.json` retains the collection folder, item, source, creator, rights, tags and repeated
+`--reuse` marks. Both are named after their own content, so the same media may be recorded with another folder or other
+marks. `compose` returns the ordered key list, a scenario-to-record map and one segment per record; repeated references
+keep their positions.
+
+Identical writes are idempotent. `add` replaces the result of a key only when the stored one no longer verifies: the
+media changed, moved or disappeared, or its collection was sealed again with other metadata. While the stored result
+still verifies, other bytes, another folder or other `--reuse` marks for the same key are a conflict. To replace it on
+purpose, delete `key-<key>` and add again. When a record itself is damaged (`immutable cache record differs`), delete
+that `manifest-` or `segment-` file and add again.
+
+**Keep the cache private.** It stores folder names, source, creator, tags and the whole specification with its input
+paths. Never put it into a public repository, a public CI cache or an artifact.
+
+Python: `media_library.collection.segments.scenario_key(spec)` and
 `Inventory(root, cache).lookup(spec)`, `.add(spec, (folder, path), reuse, result)` or `.compose(keys)` with `Path`
 roots. Missing files raise `OSError`; invalid evidence raises `ValueError`.
 
