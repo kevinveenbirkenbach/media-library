@@ -20,7 +20,7 @@ ERRORS = (ValueError, KeyError, TypeError, OSError, RecursionError)
 
 
 class Refused(ValueError):
-    """Its message is printed, so it never holds content of the policy."""
+    pass
 
 
 class Revoked(Refused):
@@ -90,15 +90,10 @@ def parse_entries(data):
     return entries
 
 
-def verify(root, entries, name, use, active):
+def permit(item, use):
     target, purpose = use
-    if name not in entries:
-        raise Refused("the asset or a parent is not listed")
-    item = entries[name]
     if item.get("revoked", False):
         raise Revoked("the asset or a parent is revoked")
-    if name in active:
-        raise Refused("the parents form a circle")
     if target not in TARGETS[item["classification"]]:
         raise Refused("the classification forbids this target")
     allowed = item["allowed"]
@@ -106,6 +101,15 @@ def verify(root, entries, name, use, active):
         raise Refused("no grant for this target and purpose")
     if target == "github-public" and item.get("license_status") != "verified":
         raise Refused("the license is not verified")
+
+
+def verify(root, entries, name, use, active):
+    if name not in entries:
+        raise Refused("the asset or a parent is not listed")
+    if name in active:
+        raise Refused("the parents form a circle")
+    item = entries[name]
+    permit(item, use)
     if collection.digest(root, name)[0] != item["sha256"]:
         raise Refused("the file differs from its recorded checksum")
     for parent in parent_names(item):

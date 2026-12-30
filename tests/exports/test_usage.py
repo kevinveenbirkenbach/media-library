@@ -26,20 +26,26 @@ allowed = ["github-private-render", "github-public-render"]
 '''
         self.policy.write_text(self.header + self.entry)
 
-    def check(self, target, purpose="rendering", project="demo"):
+    def check(self, target):
+        return self.ask(target, "rendering", "demo")
+
+    def ask(self, target, purpose, project):
         return cli.main(["check-use", str(self.file), "--policy", str(self.policy), "--project", project,
                          "--target", target, "--purpose", purpose])
 
-    def refused(self, reason, *args, **kwargs):
+    def refused(self, reason, target):
+        self.explains(reason, target, "rendering", "demo")
+
+    def explains(self, reason, target, purpose, project):
         with contextlib.redirect_stderr(io.StringIO()) as stderr:
-            self.assertEqual(self.check(*args, **kwargs), 1)
+            self.assertEqual(self.ask(target, purpose, project), 1)
         self.assertEqual(stderr.getvalue(), f"check-use: {reason}\n")
 
     def test_refuses_another_project(self):
-        self.refused("the policy belongs to another project", "github-private", project="other")
+        self.explains("the policy belongs to another project", "github-private", "rendering", "other")
 
     def test_refuses_another_purpose(self):
-        self.refused("no grant for this target and purpose", "github-private", purpose="publication")
+        self.explains("no grant for this target and purpose", "github-private", "publication", "demo")
 
     def test_refuses_an_unverified_license(self):
         self.policy.write_text(self.header + self.entry.replace('"private"', '"public"'))
@@ -94,16 +100,19 @@ allowed = ["github-private-render", "github-public-render"]
         code = cli.main(["reuse", "--policy", str(self.policy), "--project", "demo", "--output", str(output)])
         return [row["path"] for row in tomllib.loads(output.read_text())["annotations"]] if code == 0 else code
 
-    def public(self, name, data, rights="CC0-1.0"):
+    def public(self, name, data):
+        return self.licensed(name, data, "CC0-1.0")
+
+    def licensed(self, name, data, rights):
         (self.root / name).write_bytes(data)
         return (f'[[asset]]\npath = "{name}"\nsha256 = "{hashlib.sha256(data).hexdigest()}"\n'
                 'classification = "public"\nallowed = ["github-public-publish"]\nlicense_status = "verified"\n'
-                f'rights = "{rights}"\ncopyright = "2026 Example"\n')
+                f'rights = "{rights}"\ncopyright = "2026 Kevin Veen-Birkenbach"\n')
 
     def test_reuse_refuses_names_that_are_no_license(self):
-        self.assertEqual(self.reuse(self.public("a.jpg", b"a", "MIT")), ["a.jpg"])
+        self.assertEqual(self.reuse(self.licensed("a.jpg", b"a", "MIT")), ["a.jpg"])
         for rights in ("Classpath-exception-2.0", "LicenseRef-scancode-unknown"):
-            self.assertEqual(self.reuse(self.public("a.jpg", b"a", rights)), 1)
+            self.assertEqual(self.reuse(self.licensed("a.jpg", b"a", rights)), 1)
 
     def test_reuse_leaves_out_revoked_assets_and_their_children(self):
         revoked = self.public("a.jpg", b"a") + "revoked = true\n"

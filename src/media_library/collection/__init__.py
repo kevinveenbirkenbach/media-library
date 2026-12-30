@@ -36,7 +36,6 @@ def schema() -> dict:
 
 @cache
 def spdx_ids() -> frozenset[str]:
-    # The table also holds exceptions, which are no licence on their own, and ScanCode's private LicenseRef names.
     return frozenset(symbol.key for symbol in get_spdx_licensing().known_symbols.values()
                      if not symbol.is_exception and not symbol.key.startswith("LicenseRef-"))
 
