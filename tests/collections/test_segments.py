@@ -157,6 +157,18 @@ def test_cli_round_trip_and_miss(library, tmp_path, capsys):
     assert not capsys.readouterr().out
 
 
+@pytest.mark.parametrize("damaged", ["spec.json", f"{FOLDER}/collection.json"])
+def test_undecodable_json_stays_out_of_the_error_output(library, tmp_path, capsys, damaged):
+    add(library, 1, "a.mp4")
+    (tmp_path / "spec.json").write_text(json.dumps(SPEC))
+    (tmp_path / damaged).write_bytes(b'{"title": "confidential \xff"}')
+    opts = ["--root", str(tmp_path), "--cache", str(tmp_path / "cache")]
+    assert cli.main(["segments", "lookup", *opts, str(tmp_path / "spec.json")]) == 1
+    printed = capsys.readouterr()
+    assert printed.err
+    assert "confidential" not in printed.out + printed.err
+
+
 @pytest.mark.parametrize("bad", [False, 1, "true", None])
 def test_requires_all_passes(library, bad):
     result = evidence(b"abc", 1)

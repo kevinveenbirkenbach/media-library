@@ -35,6 +35,9 @@ def _execute(args):
 def _run(args):
     try:
         print(json.dumps(_execute(args), sort_keys=True))
+    except UnicodeDecodeError:
+        print("segments: invalid UTF-8; check the specification, the result and collection.json", file=sys.stderr)
+        return 1
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
         print(f"segments: {error!r}", file=sys.stderr)
         return 1
