@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.2.0] - 2027-01-01
+
+Added:
+
+- CLI: *check-use* tells whether a file may be used for a target and purpose
+- CLI: *reuse* writes REUSE annotations for files cleared for publication
+- CLI: *segments* finds, checks and orders rendered clips for reuse
+- Python: *Inventory* and *scenario_key* offer the same to scripts
+
+Changed:
+
+- Licence: the software is under the MIT License now; media keep their own
+- Rights: a licence exception on its own no longer counts as a licence
+
+Upgrade notes:
+
+- Rights: name a full licence where *rights* holds only an exception
+- Search: until then the next index run skips that collection, files stay
+
+Contributors:
+
+- [Kevin Veen-Birkenbach](https://veen.world): review, error output, tests
+
 ## [0.1.2] - 2026-12-13
 
 Fixed:
